@@ -1616,19 +1616,19 @@ def fetch_stale_businesses(limit=500):
 
 def get_vault_metrics():
     conn = get_db_conn()
-    total = conn.execute("SELECT COUNT(*) FROM businesses").fetchone()
-    social = conn.execute(
+    (total,) = conn.execute("SELECT COUNT(*) FROM businesses").fetchone()
+    (social,) = conn.execute(
         "SELECT COUNT(*) FROM businesses WHERE linkedin != '' OR facebook != '' OR instagram != '' OR other_socials != ''"
     ).fetchone()
-    email = conn.execute("SELECT COUNT(*) FROM businesses WHERE email != ''").fetchone()
-    live_sites = conn.execute("SELECT COUNT(*) FROM businesses WHERE site_status LIKE 'Live%'").fetchone()
-    p_total = conn.execute("SELECT COUNT(*) FROM people").fetchone()
-    p_soc = conn.execute(
+    (email,) = conn.execute("SELECT COUNT(*) FROM businesses WHERE email != ''").fetchone()
+    (live_sites,) = conn.execute("SELECT COUNT(*) FROM businesses WHERE site_status LIKE 'Live%'").fetchone()
+    (p_total,) = conn.execute("SELECT COUNT(*) FROM people").fetchone()
+    (p_soc,) = conn.execute(
         "SELECT COUNT(*) FROM people WHERE linkedin != '' OR facebook != '' OR instagram != '' OR threads != ''"
     ).fetchone()
     conn.close()
     return total, social, email, live_sites, p_total, p_soc
-              
+
 # ==============================================================================
 # 11. CLI BACKGROUND HARVESTER (OPTIONAL HEADLESS EXECUTION)
 # ==============================================================================
