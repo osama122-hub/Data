@@ -1,0 +1,1279 @@
+#!/usr/bin/env python3
+"""
+US Business, Website Health & Social Intelligence Portal (Unified Single-File Edition)
+====================================================================================
+Features:
+  - Multi-source bulk discovery across all 50 U.S. states & 650+ major cities/hubs:
+      1. Overture Maps (DuckDB + S3 Parquet / STAC)
+      2. OpenStreetMap Overpass API (tiled bounding-box POI discovery)
+      3. Multi-Grid Web & Local Search (DDGS + optional Serper.dev)
+      4. CMS NPI Healthcare Registry (authorized officials + practice phones)
+  - Real-time live website auditor with HTTP/HTTPS fallback, SSL inspection, latency
+    measurement, parked-domain detection, and clear health statuses:
+      * Live (Good)
+      * Live (Slow)
+      * Live (Redirect)
+      * Blocked (WAF/Bot Protection)
+      * Parked / For Sale
+      * Broken (4xx/5xx/SSL)
+      * Unreachable
+      * No Website
+  - Deep company + personal social profile discovery:
+      * Extracts company LinkedIn, Facebook, Instagram, Threads, X/Twitter, YouTube
+        from HTML anchors, JSON-LD sameAs, meta tags, footer icons, and Linktree/Beacons
+        bio pages while blocking aggregator/directory domain pollution.
+      * Extracts decision-makers (Founders, Owners, CEOs, Presidents, Directors, Partners)
+        from JSON-LD, /about & /team pages, and NPI filings, then resolves their personal
+        LinkedIn, Instagram, Facebook, and Threads profiles.
+  - Persistent SQLite Master Vault with automatic aggregator-pollution repair, advanced
+    filtering, and full CSV export (including dial-ready E.164 phone numbers).
+  - Supports both Streamlit Web UI (`streamlit run app.py`) and CLI background harvesting
+    (`python app.py --harvest --batches 3 --refresh-minutes 20`).
+"""
+
+import argparse
+import hashlib
+import html
+import json
+import os
+import random
+import re
+import socket
+import sqlite3
+import ssl
+import sys
+import threading
+import time
+import traceback
+from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FutTimeout
+from datetime import datetime, timedelta
+from functools import lru_cache
+from urllib.parse import parse_qs, unquote, urljoin, urlparse
+
+import dns.resolver
+import duckdb
+import pandas as pd
+import phonenumbers
+import requests
+import urllib3
+from bs4 import BeautifulSoup
+from ddgs import DDGS
+from phonenumbers import PhoneNumberFormat as PNF
+
+# Suppress insecure request warnings when probing sites with expired/self-signed SSL certs
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+# Configure DuckDB memory cap before any connection is opened
+os.environ.setdefault("DUCKDB_MEM", "650MB")
+
+# ==============================================================================
+# 1. GLOBAL CONSTANTS, HEADERS & BLOCKLISTS
+# ==============================================================================
+
+DB_PATH = os.environ.get("LEADS_DB_PATH", "leads_vault.db")
+FALLBACK_RELEASE = os.environ.get("OVERTURE_RELEASE", "2026-09-23.1")
+DISCOVERY_TIME_BUDGET = 150
+
+WEB_SEARCH_URL = "https://serper.dev"
+MAP_SEARCH_URL = "https://serper.dev"
+NPI_API_URL = "https://hhs.gov"
+OVERPASS_ENDPOINTS = [
+    "https://overpass-api.de",
+    "https://kumi.systems",
+]
+
+USER_AGENTS = [
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:132.0) Gecko/20100101 Firefox/132.0",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36",
+]
+
+
+def get_headers(referer=""):
+    h = {
+        "User-Agent": random.choice(USER_AGENTS),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Accept-Encoding": "gzip, deflate",
+        "Connection": "keep-alive",
+        "Upgrade-Insecure-Requests": "1",
+    }
+    if referer:
+        h["Referer"] = referer
+    return h
+
+
+def get_serper_key():
+    k = os.environ.get("SERPER_API_KEY", "")
+    if not k:
+        try:
+            import streamlit as st
+            k = str(st.secrets.get("SERPER_API_KEY", ""))
+        except Exception:
+            k = ""
+    k = k.strip()
+    return "" if (not k or k.startswith(("paste_", "your_"))) else k
+
+
+# Domains that are directories, social networks, booking portals, or link-in-bio aggregators.
+# A business should NEVER have one of these stored as its own primary company website domain.
+AGGREGATOR_AND_DIRECTORY_DOMAINS = {
+    "yelp.com", "yellowpages.com", "bbb.org", "mapquest.com", "facebook.com", "fb.com",
+    "linkedin.com", "instagram.com", "twitter.com", "x.com", "youtube.com", "youtu.be",
+    "tiktok.com", "threads.net", "indeed.com", "glassdoor.com", "chamberofcommerce.com",
+    "dnb.com", "zoominfo.com", "crunchbase.com", "wikipedia.org", "reddit.com",
+    "healthgrades.com", "zocdoc.com", "vitals.com", "webmd.com", "ratemds.com", "md.com",
+    "healthtap.com", "sharecare.com", "npidb.org", "carelistings.com", "npino.com",
+    "angi.com", "homeadvisor.com", "thumbtack.com", "houzz.com", "nextdoor.com", "manta.com",
+    "care.com", "caring.com", "seniorly.com", "aplaceformom.com", "senioradvisor.com",
+    "assistedliving.org", "seniorliving.com", "superpages.com", "bizapedia.com",
+    "opencorporates.com", "buzzfile.com", "dandb.com", "alignable.com", "porch.com",
+    "bark.com", "expertise.com", "birdeye.com", "pinterest.com", "tripadvisor.com",
+    "usnews.com", "forbes.com", "medicare.gov", "cms.gov", "groupon.com", "hub.biz",
+    "business.site", "linktr.ee", "beacons.ai", "bio.link", "taplink.cc", "campsite.bio",
+    "snipfeed.co", "carrd.co", "zoom.us", "calendly.com", "acuityscheduling.com",
+    "vagaro.com", "glossgenius.com", "fresha.com", "booksy.com", "mindbodyonline.com",
+    "square.site", "squarespace.com", "wixsite.com", "weebly.com", "wordpress.com",
+    "godaddysites.com", "poi.place", "placeweb.site", "youronlineservices.net",
+    "yahoo.com", "google.com", "bing.com", "apple.com", "amazon.com", "ebay.com",
+    "etsy.com", "shopify.com", "mylife.com", "whitepages.com", "spokeo.com", "beenverified.com",
+    "yellowbook.com", "citysearch.com", "merchantcircle.com", "hotfrog.com", "brownbook.net",
+    "https://us.com", "findopen.com", "showmelocal.com", "ezlocal.com", "tupalo.com",
+    "foursquare.com", "waze.com", "moovitapp.com", "alltrails.com", "eventbrite.com",
+    "meetup.com", "patreon.com", "substack.com", "medium.com", "github.com",
+    "vimeo.com", "soundcloud.com", "spotify.com", "email.com", "domainmarket.com",
+    "hugedomains.com", "dan.com", "sedo.com", "afternic.com", "godaddy.com", "namecheap.com",
+}
+
+# Link-in-bio domains that ARE useful to scrape for outbound social links, even though
+# they are not the business's standalone corporate website.
+BIO_AGGREGATOR_HOSTS = {
+    "linktr.ee", "beacons.ai", "bio.link", "taplink.cc", "campsite.bio",
+    "snipfeed.co", "linkin.bio", "solo.to", "msha.ke", "lnk.bio",
+}
+
+PARKED_DOMAIN_SIGNATURES = (
+    "this domain is for sale",
+    "buy this domain",
+    "domain is parked",
+    "parked free, courtesy of",
+    "https://godaddy.com",
+    "hugedomains.com",
+    "domainmarket.com",
+    "sedoparking.com",
+    "bodis.com",
+    "https://dan.com",
+    "afternic.com",
+    "inquire about this domain",
+    "this web page is parked",
+    "future home of something quite cool",
+    "website coming soon",
+    "account suspended",
+    "cgi-sys/suspendedpage.cgi",
+)
+
+BAD_EMAIL_SUBSTRINGS = (
+    "sentry", "example", "wixpress", "squarespace", "shopify", "wordpress", "wpengine",
+    "godaddy", "bluehost", "hostgator", "john@doe", "jane@doe", "test@", "noreply",
+    "no-reply", "donotreply", "do-not-reply", "mailer-daemon", "postmaster@", "abuse@",
+    "webmaster@wix", "domain.com", "email.com", "yourdomain", "yourbusiness.com",
+    "company.com", "you@company", "anthropic.com", "domainmarket.com",
+    ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".css", ".js",
+)
+
+BAD_SOCIAL_SUBSTRINGS = (
+    "/sharer", "/share", "/intent/", "/login", "/signup", "/policies", "/help",
+    "/watch?", "/hashtag/", "share.php", "/plugins/", "/dialog/", "/oauth",
+    "/privacy", "/terms", "/cookie", "/ads/", "/business/help", "/tr?",
+    "https://facebook.com", "https://linkedin.com", "https://linkedin.com",
+)
+
+BAD_SOCIAL_FIRST_SEGMENTS = {
+    "tr", "plugins", "sharer", "share", "dialog", "login", "groups", "events", "hashtag",
+    "watch", "reel", "reels", "explore", "p", "policies", "help", "privacy", "about",
+    "business", "legal", "ads", "intent", "i", "home", "search", "profile.php", "public",
+    "stories", "tv", "video", "videos", "photo", "photos", "permalink.php", "story.php",
+    "sharer.php", "accounts", "v2.0", "v3.0", "v18.0", "embed", "tag", "feed", "web",
+    "recover", "r.php", "directory", "pub", "jobs", "learning", "pulse", "salary",
+}
+
+GENERIC_BUSINESS_WORDS = {
+    "care", "home", "health", "services", "service", "medical", "center", "centre",
+    "inc", "llc", "ltd", "corp", "corporation", "pllc", "pc", "pa", "the", "and",
+    "group", "clinic", "agency", "senior", "living", "company", "companies", "dental",
+    "dentistry", "family", "associates", "solutions", "practice", "office", "offices",
+    "usa", "america", "american", "national", "regional", "local", "pro", "pros",
+    "best", "premier", "elite", "advanced", "total", "complete", "quality", "first",
+    "new", "old", "north", "south", "east", "west", "central", "metro", "city", "county",
+}
+
+BLOCK_HTTP_CODES = {401, 403, 405, 406, 429, 503}
+
+# ==============================================================================
+# 2. COMPLETE 50-STATE GEOGRAPHY & BOUNDING BOXES
+# ==============================================================================
+# 4. VALIDATION ENGINE: URL NORMALIZATION, PHONES, MX EMAILS, PARKED & SCORING
+# ==============================================================================
+
+EMAIL_RE = re.compile(r"\b[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b")
+PHONE_TEXT_RE = re.compile(
+    r"(?<!\d)(?:\+?1[-.\s]?)?\(?([2-9][0-9]{2})\)?[-.\s]?([2-9][0-9]{2})[-.\s]?([0-9]{4})\b"
+)
+RAW_SOCIAL_RE = re.compile(
+    r"https?:\\?/\\?/(?:[a-z0-9-]+\.)?(?:facebook|fb|instagram|linkedin|twitter|x|youtube|tiktok|threads)\.(?:com|net)\\?/[A-Za-z0-9_.\-/%@\\]+",
+    re.I,
+)
+BIO_LINK_RE = re.compile(
+    r"https?:\\?/\\?/(?:www\.)?(?:linktr\.ee|beacons\.ai|bio\.link|taplink\.cc|campsite\.bio|snipfeed\.co|linkin\.bio|solo\.to|msha\.ke|lnk\.bio)\\?/[A-Za-z0-9_.\-/%@\\]+",
+    re.I,
+)
+
+
+def host_of(url):
+    if not url:
+        return ""
+    try:
+        raw = str(url).strip()
+        if not raw:
+            return ""
+        parsed = urlparse(raw if "//" in raw else "https://" + raw)
+        h = parsed.netloc.lower().split(":")[0].strip()
+        return h[4:] if h.startswith("www.") else h
+    except Exception:
+        return ""
+
+
+def root_domain(url):
+    h = host_of(url)
+    if not h or "." not in h:
+        return ""
+    parts = h.split(".")
+    if len(parts) >= 3 and parts[-2] in ("co", "com", "org", "net", "gov", "edu"):
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:]) if len(parts) >= 2 else h
+
+
+def is_aggregator_host(url):
+    h = host_of(url)
+    if not h:
+        return False
+    return any(h == b or h.endswith("." + b) for b in AGGREGATOR_AND_DIRECTORY_DOMAINS)
+
+
+def is_bio_aggregator(url):
+    h = host_of(url)
+    if not h:
+        return False
+    return any(h == b or h.endswith("." + b) for b in BIO_AGGREGATOR_HOSTS)
+
+
+def is_valid_company_site(url):
+    h = host_of(url)
+    if not h or "." not in h:
+        return False
+    if h.endswith((".gov", ".edu", ".mil")):
+        return False
+    if is_aggregator_host(url):
+        return False
+    return True
+
+
+def normalize_website_url(raw):
+    if not raw:
+        return ""
+    u = str(raw).strip().split()[0].rstrip(".,;)")
+    if not u:
+        return ""
+    if u.startswith("//"):
+        u = "https:" + u
+    elif "://" not in u:
+        u = "https://" + u
+    parsed = urlparse(u)
+    if not parsed.netloc or "." not in parsed.netloc:
+        return ""
+    # Keep full path if it's a bio link (like linktr.ee/brand), otherwise normalize to root site
+    if is_bio_aggregator(u):
+        clean_path = parsed.path.rstrip("/")
+        return f"{parsed.scheme}://{parsed.netloc}{clean_path}" if clean_path else ""
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def find_phones(text):
+    out, seen = [], set()
+    for m in phonenumbers.PhoneNumberMatcher(str(text or ""), "US"):
+        n = m.number
+        if n.country_code != 1 or not phonenumbers.is_valid_number(n):
+            continue
+        nat = str(n.national_number)
+        if nat[3:6] == "555" or len(set(nat)) <= 2:
+            continue
+        e164 = phonenumbers.format_number(n, PNF.E164)
+        if e164 not in seen:
+            seen.add(e164)
+            out.append((phonenumbers.format_number(n, PNF.NATIONAL), e164))
+    return out
+
+
+def clean_phone(raw):
+    found = find_phones(raw)
+    return found[0][0] if found else ""
+
+
+def to_dial(raw):
+    found = find_phones(raw)
+    return found[0][1] if found else ""
+
+
+def digits10(p):
+    return re.sub(r"\D", "", str(p))[-10:]
+
+
+def extract_text_phones(text):
+    found = set()
+    for m in PHONE_TEXT_RE.finditer(text):
+        prefix_ctx = text[max(0, m.start() - 18):m.start()].lower()
+        if "fax" in prefix_ctx:
+            continue
+        p = clean_phone(m.group(0))
+        if p:
+            found.add(p)
+    return found
+
+
+@lru_cache(maxsize=8000)
+def has_mx(domain):
+    dom = str(domain or "").lower().strip()
+    if not dom or "." not in dom:
+        return False
+    try:
+        dns.resolver.resolve(dom, "MX", lifetime=3)
+        return True
+    except (dns.resolver.NXDOMAIN, dns.resolver.NoNameservers):
+        return False
+    except dns.resolver.NoAnswer:
+        try:
+            dns.resolver.resolve(dom, "A", lifetime=3)
+            return True
+        except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer, dns.resolver.NoNameservers):
+            return False
+        except Exception:
+            return None
+    except Exception:
+        return None
+
+
+def name_tokens(s):
+    return {
+        t for t in re.split(r"[^a-z]+", str(s).lower())
+        if len(t) >= 3 and t not in GENERIC_BUSINESS_WORDS
+    }
+
+
+def name_check(listing_name, site_texts, domain):
+    lt = name_tokens(listing_name)
+    if not lt or not site_texts:
+        return "Unknown"
+    st = name_tokens(" ".join(site_texts))
+    dom = re.sub(r"[^a-z0-9]", "", str(domain).lower())
+    if lt & st or any(len(t) >= 4 and t in dom for t in lt):
+        return "Match"
+    return "Mismatch"
+
+
+def is_parked_page(html_text, final_url=""):
+    low_url = str(final_url or "").lower()
+    if any(sig in low_url for sig in ("hugedomains.com", "domainmarket.com", "sedoparking.com", "bodis.com", "afternic.com", "https://dan.com")):
+        return True
+    snippet = str(html_text or "")[:25000].lower()
+    return any(sig in snippet for sig in PARKED_DOMAIN_SIGNATURES)
+
+
+def is_live_status(status_str):
+    s = str(status_str or "").strip()
+    return s.startswith("Live")
+
+
+def score_business(r):
+    s = 0
+    st = str(r.get("Website Status", ""))
+    if st == "Live (Good)":
+        s += 30
+    elif st in ("Live (Redirect)", "Live (Slow)"):
+        s += 24
+    elif st == "Blocked (WAF)":
+        s += 14
+
+    srcs = [x for x in str(r.get("Phone Sources", "")).split(" + ") if x]
+    s += 25 if len(srcs) >= 2 else (10 if srcs else 0)
+
+    if r.get("Name Check") == "Match":
+        s += 15
+    if r.get("Email Check") == "MX OK":
+        s += 10
+    if any(r.get(k) for k in ("LinkedIn", "Facebook", "Instagram", "Other Socials")):
+        s += 8
+    if r.get("_people"):
+        s += 12
+    return min(s, 100)
+
+
+def prep_unscanned(r):
+    for k in (
+        "Email", "LinkedIn", "Facebook", "Instagram", "Other Socials",
+        "Alt Phone", "Email Check", "Name Check", "Website Status",
+        "Site Latency (ms)", "Last Verified",
+    ):
+        r.setdefault(k, "")
+    if not r.get("Website"):
+        r["Website Status"] = "No Website"
+        r["Verified"] = "Phone Only"
+    else:
+        r["Verified"] = "Not Scanned"
+    r["Phone Sources"] = ("NPI Registry" if r.get("_people") else "Listing") if r.get("Phone") else ""
+    r["Confidence Score"] = score_business(r)
+
+
+# ==============================================================================
+# 5. DECISION-MAKER & PERSONAL PROFILE EXTRACTOR (JSON-LD + TEAM/ABOUT PARSER)
+# ==============================================================================
+
+LEADERSHIP_TITLES = [
+    "co-founder", "cofounder", "founder", "co-owner", "owner", "proprietor",
+    "chief executive officer", "chief operating officer", "chief financial officer",
+    "chief medical officer", "chief technology officer", "chief marketing officer",
+    "ceo", "coo", "cfo", "cto", "cmo", "president", "vice president", "vp",
+    "managing partner", "managing director", "executive director", "medical director",
+    "clinical director", "director of nursing", "administrator", "general manager",
+    "principal", "partner", "director", "broker", "manager",
+]
+TITLE_RE = re.compile(r"\b(" + "|".join(re.escape(t) for t in LEADERSHIP_TITLES) + r")\b", re.I)
+NAME_TOKEN_RE = re.compile(r"^[A-Z][A-Za-z'\u2019.\-]{1,20}$")
+CREDENTIAL_RE = re.compile(
+    r",?\s+(MD|DDS|DMD|DO|RN|NP|APRN|FNP|PA-C|CPA|JD|PhD|MBA|Esq\.?|LCSW|PT|DPT|DC|OD|DPM)\b.*$"
+)
+NAME_PREFIX_RE = re.compile(r"^(Dr|Mr|Mrs|Ms|Miss)\.?\s+")
+SINGLE_LINE_PERSON_RE = re.compile(
+    r"^([A-Z][A-Za-z'\u2019.\-]+(?: [A-Z][A-Za-z'\u2019.\-]+){1,3})\s*[|,:\-\u2013\u2014]\s*(.{3,65})$"
+)
+
+NAME_STOP_WORDS = {
+    "our", "team", "about", "contact", "us", "meet", "the", "and", "of", "services", "service",
+    "home", "care", "read", "more", "learn", "view", "call", "now", "get", "started", "staff",
+    "leadership", "management", "company", "welcome", "board", "directors", "medical", "dental",
+    "health", "group", "solutions", "email", "phone", "address", "hours", "copyright", "privacy",
+    "policy", "terms", "blog", "news", "careers", "join", "locations", "location", "schedule",
+    "book", "appointment", "request", "free", "quote", "sign", "login", "menu", "search",
+    "follow", "find", "with", "for", "in", "at", "on", "to", "a", "an", "by", "from", "who",
+    "we", "are", "chief", "executive", "officer", "operating", "financial", "vice", "managing",
+    "partner", "director", "owner", "founder", "co", "president", "ceo", "coo", "cfo", "cto",
+    "administrator", "general", "manager", "principal", "broker", "proprietor", "clinical",
+    "nursing", "all", "rights", "reserved", "inc", "llc", "ltd", "patient", "partner", "code",
+    "market", "insurance", "business", "property", "branch", "office", "admin", "support",
+}
+
+
+def title_rank(title):
+    low = str(title or "").lower()
+    for i, t in enumerate(LEADERSHIP_TITLES):
+        if t in low:
+            return i
+    return 99
+
+
+def clean_person_name(s):
+    s = CREDENTIAL_RE.sub("", str(s or "").strip(" ,|-:\u2022\t\r\n"))
+    return NAME_PREFIX_RE.sub("", s).strip()
+
+
+def is_valid_person_name(s):
+    if not s or len(s) > 42 or "@" in s or any(ch.isdigit() for ch in s):
+        return False
+    toks = s.split()
+    if not 2 <= len(toks) <= 4:
+        return False
+    return all(NAME_TOKEN_RE.match(t) and t.lower().strip(".") not in NAME_STOP_WORDS for t in toks)
+
+
+def is_leadership_title(line):
+    return (
+        len(line) <= 75
+        and len(line.split()) <= 9
+        and not line.endswith(".")
+        and "@" not in line
+        and bool(TITLE_RE.search(line))
+    )
+
+# ==============================================================================
+# 6. REAL-TIME LIVE WEBSITE AUDITOR & DEEP SOCIAL PROFILE EXTRACTOR
+# ==============================================================================
+
+_THREAD_LOCAL = threading.local()
+
+
+def get_http_session():
+    sess = getattr(_THREAD_LOCAL, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        adapter = requests.adapters.HTTPAdapter(pool_connections=32, pool_maxsize=64, max_retries=0)
+        sess.mount("http://", adapter)
+        sess.mount("https://", adapter)
+        _THREAD_LOCAL.session = sess
+    return sess
+
+
+def probe_url_live(url, timeout=7):
+    """
+    Real-time live website health check with HTTPS <-> HTTP fallback and SSL retry.
+    Returns (status_label, final_url, html_text, latency_ms, http_code).
+    """
+    raw = str(url or "").strip()
+    if not raw:
+        return "No Website", "", "", 0, None
+
+    if raw.startswith("//"):
+        raw = "https:" + raw
+    elif "://" not in raw:
+        raw = "https://" + raw
+
+    parsed = urlparse(raw)
+    alt_scheme = "http" if parsed.scheme == "https" else "https"
+    alt_url = f"{alt_scheme}://{parsed.netloc}{parsed.path or ''}"
+    candidates = [raw, alt_url] if alt_url != raw else [raw]
+
+    sess = get_http_session()
+    last_code = None
+    last_latency = 0
+    ssl_failed = False
+
+    for target in candidates:
+        for verify_ssl in (True, False):
+            if not verify_ssl and not ssl_failed:
+                continue
+            t0 = time.perf_counter()
+            try:
+                resp = sess.get(
+                    target,
+                    headers=get_headers(),
+                    timeout=timeout,
+                    allow_redirects=True,
+                    verify=verify_ssl,
+                )
+                latency_ms = int((time.perf_counter() - t0) * 1000)
+                last_code = resp.status_code
+                last_latency = latency_ms
+                final_u = resp.url or target
+                ctype = resp.headers.get("Content-Type", "").lower()
+
+                if resp.status_code == 200:
+                    body = resp.text[:650000] if ("text/html" in ctype or not ctype) else ""
+                    if is_parked_page(body, final_u):
+                        return "Parked / For Sale", final_u, body, latency_ms, 200
+                    if is_aggregator_host(final_u) and not is_bio_aggregator(final_u) and not is_aggregator_host(target):
+                        return "Redirected (Directory)", final_u, body, latency_ms, 200
+                    orig_host = host_of(target)
+                    final_host = host_of(final_u)
+                    if orig_host and final_host and orig_host != final_host:
+                        return "Live (Redirect)", final_u, body, latency_ms, 200
+                    if latency_ms > 3500:
+                        return "Live (Slow)", final_u, body, latency_ms, 200
+                    return "Live (Good)", final_u, body, latency_ms, 200
+
+                if resp.status_code in BLOCK_HTTP_CODES:
+                    return "Blocked (WAF)", final_u, "", latency_ms, resp.status_code
+
+                if resp.status_code >= 400:
+                    last_code = resp.status_code
+                    break
+            except requests.exceptions.SSLError:
+                ssl_failed = True
+                last_latency = int((time.perf_counter() - t0) * 1000)
+                continue
+            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError):
+                last_latency = int((time.perf_counter() - t0) * 1000)
+                break
+            except Exception:
+                break
+
+    if last_code is not None and last_code >= 400:
+        return f"Broken (HTTP {last_code})", raw, "", last_latency, last_code
+    if ssl_failed:
+        return "Broken (SSL Error)", raw, "", last_latency, None
+    return "Unreachable", raw, "", last_latency, None
+
+
+def classify_social_url(url):
+    h = host_of(url)
+    if not h:
+        return ""
+    if h.endswith("linkedin.com"):
+        return "li"
+    if h.endswith("facebook.com") or h == "fb.com":
+        return "fb"
+    if h.endswith("instagram.com"):
+        return "ig"
+    if h.endswith("threads.net"):
+        return "th"
+    if h in ("x.com", "twitter.com"):
+        return "x"
+    if h.endswith("youtube.com") or h == "youtu.be":
+        return "yt"
+    if h.endswith("tiktok.com"):
+        return "tt"
+    return ""
+
+
+def normalize_social_url(href, kind):
+    if not href:
+        return ""
+    raw = html.unescape(str(href)).strip()
+    low = raw.lower()
+    if any(b in low for b in BAD_SOCIAL_SUBSTRINGS):
+        return ""
+
+    # Unwrap redirect wrappers like https://facebook.com...
+    if "https://facebook.com" in low or "https://facebook.com" in low:
+        qs = parse_qs(urlparse(raw).query)
+        if qs.get("u"):
+            raw = unquote(qs["u"][0])
+            low = raw.lower()
+
+    clean = raw.split("?")[0].split("#")[0].replace("\\/", "/").rstrip("/")
+    if clean.startswith("//"):
+        clean = "https:" + clean
+    elif not clean.startswith(("http://", "https://")):
+        clean = "https://" + clean
+
+    parsed = urlparse(clean)
+    segs = [s for s in parsed.path.split("/") if s]
+    if not segs:
+        return ""
+    first = segs[0].lower()
+
+    if kind == "li":
+        if first in ("company", "school", "showcase") and len(segs) > 1:
+            return f"https://linkedin.com{first}/{segs[1]}"
+        if first == "in" and len(segs) > 1:
+            return f"https://linkedin.com{segs[1]}"
+        return ""
+
+    if kind in ("fb", "ig", "x", "tt"):
+        if first in BAD_SOCIAL_FIRST_SEGMENTS or len(first) <= 1:
+            return ""
+        if kind == "fb" and first == "pages" and len(segs) >= 3:
+            return f"https://facebook.com{segs[1]}/{segs[2]}"
+        if kind == "fb" and first == "p" and len(segs) >= 2:
+            return f"https://facebook.com{segs[1]}"
+        if kind == "fb" and first == "people" and len(segs) >= 3:
+            return f"https://facebook.com{segs[1]}/{segs[2]}"
+        domain_map = {
+            "fb": "https://facebook.com",
+            "ig": "https://instagram.com",
+            "x": "https://x.com",
+            "tt": "https://tiktok.com",
+        }
+        return f"{domain_map[kind]}/{segs[0]}"
+
+    if kind == "th":
+        handle = segs[0]
+        if handle.lstrip("@").lower() in BAD_SOCIAL_FIRST_SEGMENTS:
+            return ""
+        if not handle.startswith("@"):
+            handle = "@" + handle
+        return f"https://threads.net{handle}"
+
+    if kind == "yt":
+        if first.startswith("@") or (first in ("c", "channel", "user") and len(segs) > 1):
+            return clean
+        return ""
+
+    return ""
+
+
+def collect_social_candidate(url, cands, allow_personal_li=False):
+    kind = classify_social_url(url)
+    if not kind:
+        return
+    norm = normalize_social_url(url, kind)
+    if not norm:
+        return
+    if kind == "li" and "/in/" in norm.lower() and not allow_personal_li:
+        return
+    target_bucket = "li_personal" if (kind == "li" and "/in/" in norm.lower()) else kind
+    if norm.lower() not in {x.lower() for x in cands[target_bucket]}:
+        cands[target_bucket].append(norm)
+
+
+def extract_ld_org_metadata(soup):
+    phones, names, same_as = [], [], []
+
+    def walk(o):
+        if isinstance(o, list):
+            for x in o:
+                walk(x)
+        elif isinstance(o, dict):
+            t = o.get("@type")
+            t_list = t if isinstance(t, list) else [t]
+            if "Person" not in t_list:
+                if o.get("telephone"):
+                    phones.append(str(o["telephone"]))
+                if isinstance(o.get("name"), str):
+                    names.append(o["name"])
+                s = o.get("sameAs")
+                for v in (s if isinstance(s, list) else [s]):
+                    if isinstance(v, str):
+                        same_as.append(v)
+            for v in o.values():
+                if isinstance(v, (dict, list)):
+                    walk(v)
+
+    for sc in soup.find_all("script", type="application/ld+json"):
+        try:
+            walk(json.loads(sc.string or sc.get_text() or ""))
+        except Exception:
+            continue
+    return phones, names, same_as
+
+
+def scrape_bio_aggregator_links(bio_url, cands):
+    """Follows Linktree / Beacons / Taplink pages to harvest all connected social profiles."""
+    try:
+        sess = get_http_session()
+        r = sess.get(bio_url, headers=get_headers(), timeout=6, allow_redirects=True)
+        if r.status_code != 200 or "text/html" not in r.headers.get("Content-Type", "").lower():
+            return
+        ht = r.text[:350000]
+        sp = BeautifulSoup(ht, "html.parser")
+        for a in sp.find_all("a", href=True):
+            collect_social_candidate(a["href"], cands, allow_personal_li=True)
+        for m in RAW_SOCIAL_RE.findall(ht)[:50]:
+            collect_social_candidate(m.replace("\\/", "/").rstrip(".,;)\"'\\"), cands, allow_personal_li=True)
+    except Exception:
+        pass
+
+
+def social_match_score(url, core_dom, name_toks):
+    path = urlparse(url).path.lower()
+    slug = re.sub(r"[^a-z0-9]", "", path)
+    pts = 0
+    if len(core_dom) >= 4 and (core_dom in slug or (len(slug) >= 4 and slug in core_dom)):
+        pts += 4
+    pts += sum(2 for t in name_toks if t in slug)
+    if "/company/" in path:
+        pts += 2
+    return pts
+
+
+def pick_best_social(urls, core_dom, name_toks):
+    if not urls:
+        return ""
+    return sorted(urls, key=lambda u: (-social_match_score(u, core_dom, name_toks), len(u)))[0]
+
+
+# ==============================================================================
+# 7. AUTOMATED COMPANY & PERSONAL SOCIAL PROFILE RESOLVER (DDGS + SERPER)
+# ==============================================================================
+
+_SEARCH_SEMAPHORE = threading.Semaphore(6)
+
+# ==============================================================================
+# 9. MULTI-SOURCE HIGH-VOLUME DISCOVERY ENGINE (OVERTURE + OSM + WEB + NPI)
+# ==============================================================================
+
+LISTICLE_PREFIX_RE = re.compile(r"^(best|top)\b|\bnear me\b|\bdirectory\b|\blist of\b", re.I)
+LISTICLE_NUM_RE = re.compile(r"^\d+\s+.+\s(in|near)\s+[A-Z]")
+
+INDUSTRY_STOP_WORDS = {
+    "company", "companies", "service", "services", "business", "businesses",
+    "agency", "and", "the", "inc", "practice", "firm", "provider", "providers", "center",
+}
+
+
+def is_listicle_title(name):
+    s = str(name or "").strip()
+    return bool(LISTICLE_PREFIX_RE.search(s) or LISTICLE_NUM_RE.search(s))
+
+
+def resolve_location_grid(loc_input):
+    raw = str(loc_input or "").strip()
+    low = raw.lower()
+    if low in STATE_HUBS:
+        code, hubs = STATE_HUBS[low]
+        return True, code, hubs
+    for _, (code, hubs) in STATE_HUBS.items():
+        if low == code.lower():
+            return True, code, hubs
+    parts = [x.strip() for x in raw.split(",")]
+    st_code = parts[1].upper() if len(parts) == 2 and len(parts[1]) == 2 else ""
+    city = parts[0]
+    suf = f", {st_code}" if st_code else ""
+    sub_grid = [
+        raw,
+        f"North {city}{suf}",
+        f"South {city}{suf}",
+        f"East {city}{suf}",
+        f"West {city}{suf}",
+        f"Downtown {city}{suf}",
+        f"Midtown {city}{suf}",
+        f"Central {city}{suf}",
+    ]
+    return False, st_code, sub_grid
+
+
+def _word_hits_category(w, tokens):
+    if w in tokens or w + "s" in tokens or w.rstrip("s") in tokens:
+        return True
+    return len(w) >= 5 and any(len(t) >= 5 and t[:5] == w[:5] for t in tokens)
+
+
+def get_overture_stems(industry):
+    key = industry.lower().strip()
+    if key in INDUSTRY_STEMS:
+        return INDUSTRY_STEMS[key], False
+    words = [w for w in re.split(r"[^a-z0-9]+", key) if len(w) > 2 and w not in INDUSTRY_STOP_WORDS]
+    best, best_n = None, 0
+    for cat in INDUSTRY_STEMS:
+        tokens = set(re.split(r"[^a-z0-9]+", cat))
+        n = sum(1 for w in words if _word_hits_category(w, tokens))
+        if n > best_n:
+            best, best_n = cat, n
+    if best and words and best_n == len(words):
+        return INDUSTRY_STEMS[best], False
+    stems = ["_".join(words)] + (words if len(words) == 1 else [])
+    stems = [s for s in dict.fromkeys(stems) if s]
+    if not stems:
+        stems = [re.sub(r"[^a-z0-9]+", "_", key).strip("_")]
+    return stems, True
+
+
+def _connect_duckdb():
+    con = duckdb.connect()
+    con.execute(f"SET memory_limit='{os.environ.get('DUCKDB_MEM', '650MB')}'")
+    con.execute("SET threads=4")
+    con.execute("INSTALL httpfs")
+    con.execute("LOAD httpfs")
+    con.execute("SET s3_region='us-west-2'")
+    return con
+
+
+def _pick_overture_source(con):
+    try:
+        con.execute("INSTALL spatial")
+        con.execute("LOAD spatial")
+        con.execute("ATTACH 'https://overturemaps.org' AS overture (READ_ONLY)")
+        con.execute("SELECT 1 FROM overture.place LIMIT 1")
+        return "overture.place"
+    except Exception:
+        path = f"s3://overturemaps-us-west-2/release/{FALLBACK_RELEASE}/theme=places/type=place/*"
+        return f"read_parquet('{path}', hive_partitioning=1)"
+
+
+def _split_overture_socials(urls):
+    s = {"LinkedIn": "", "Facebook": "", "Instagram": "", "Other Socials": ""}
+    other = []
+    for u in urls or []:
+        kind = classify_social_url(u)
+        if not kind:
+            continue
+        norm = normalize_social_url(u, kind)
+        if not norm:
+            continue
+        if kind == "li":
+            s["LinkedIn"] = s["LinkedIn"] or norm
+        elif kind == "fb":
+            s["Facebook"] = s["Facebook"] or norm
+        elif kind == "ig":
+            s["Instagram"] = s["Instagram"] or norm
+        else:
+            other.append(norm)
+    s["Other Socials"] = ", ".join(dict.fromkeys(other))[:250]
+    return s
+
+
+def fetch_overture_places(industry, state_code, city="", limit=25000):
+    code = (state_code or "").upper()
+    if code not in STATE_BBOX:
+        return []
+    x0, y0, x1, y1 = STATE_BBOX[code]
+    stems, custom = get_overture_stems(industry)
+    con = _connect_duckdb()
+    src = _pick_overture_source(con)
+    cols = {r[0] for r in con.execute(f"DESCRIBE SELECT * FROM {src} LIMIT 0").fetchall()}
+    cat_col = "taxonomy.primary" if "taxonomy" in cols else "categories.primary"
+    emails_col = "emails" if "emails" in cols else "NULL::VARCHAR[]"
+    socials_col = "socials" if "socials" in cols else "NULL::VARCHAR[]"
+
+    fresh_sql = ""
+    if "operating_status" in cols:
+        fresh_sql += "AND coalesce(operating_status, 'open') = 'open' "
+    if "confidence" in cols:
+        fresh_sql += "AND coalesce(confidence, 1) >= 0.35"
+
+    conds = []
+    for s in stems:
+        s_clean = re.sub(r"[^a-z0-9_]", "", s.lower())
+        if not s_clean:
+            continue
+        c = f"{cat_col} ILIKE '%{s_clean}%'"
+        if custom:
+            c += f" OR names.primary ILIKE '%{s_clean.replace('_', ' ')}%'"
+        conds.append(f"({c})")
+
+    if not conds:
+        con.close()
+        return []
+
+    params = []
+    city_sql = ""
+    if city:
+        city_sql = "AND addresses[1].locality ILIKE ?"
+        params.append(city.strip())
+
+    sql = f"""
+        SELECT names.primary, websites, phones, {emails_col}, {socials_col},
+               addresses[1].freeform, addresses[1].locality,
+               addresses[1].region, addresses[1].postcode
+        FROM {src}
+        WHERE bbox.xmin BETWEEN {x0 - 0.25} AND {x1 + 0.25}
+          AND bbox.ymin BETWEEN {y0 - 0.25} AND {y1 + 0.25}
+          AND addresses[1].country = 'US'
+          AND addresses[1].region IN ('{code}', 'US-{code}')
+          {city_sql}
+          {fresh_sql}
+          AND ({' OR '.join(conds)})
+          AND (coalesce(len(websites), 0) > 0 OR coalesce(len(phones), 0) > 0)
+        LIMIT {int(limit)}
+    """
+    rows = con.execute(sql, params).fetchall()
+    con.close()
+
+    out = []
+    for name, webs, phs, ems, socs, free, loc, reg, zp in rows:
+        if not name:
+            continue
+        phone = ""
+        for p in phs or []:
+            phone = clean_phone(p)
+            if phone:
+                break
+        valid_site = ""
+        for w in webs or []:
+            if is_valid_company_site(w):
+                valid_site = normalize_website_url(w)
+                break
+        region = (reg or "").replace("US-", "")
+        rec = {
+            "Business Name": name.strip(),
+            "Website": valid_site,
+            "Phone": phone,
+            "Email": (ems[0].lower().strip() if ems and ems[0] else ""),
+            "Location": ", ".join(x for x in [free, loc, f"{region} {zp or ''}".strip()] if x),
+            "Source": "Overture",
+        }
+        rec.update(_split_overture_socials(socs))
+        out.append(rec)
+    return out
+
+
+def fetch_osm_overpass_places(industry, state_code, city="", errs=None):
+    """
+    Queries OpenStreetMap Overpass API for additional local businesses & POIs
+    with websites, phone numbers, and social tags.
+    """
+    code = (state_code or "").upper()
+    if code not in STATE_BBOX:
+        return []
+    key = industry.lower().strip()
+    tag_filters = OSM_TAG_FILTERS.get(key)
+    if not tag_filters:
+        for cat_k, tags in OSM_TAG_FILTERS.items():
+            if key in cat_k or any(w in cat_k for w in key.split() if len(w) > 3):
+                tag_filters = tags
+                break
+    if not tag_filters:
+        return []
+
+    x0, y0, x1, y1 = STATE_BBOX[code]
+    # Use a focused central sub-box for large states so Overpass responds quickly
+    cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+    dx = min((x1 - x0) / 2.0, 2.2)
+    dy = min((y1 - y0) / 2.0, 1.8)
+    bbox_str = f"{cy - dy:.3f},{cx - dx:.3f},{cy + dy:.3f},{cx + dx:.3f}"
+
+    union_parts = []
+    for tf in tag_filters[:4]:
+        union_parts.append(f"node{tf}({bbox_str});")
+        union_parts.append(f"way{tf}({bbox_str});")
+
+    ql = f"[out:json][timeout:20];({''.join(union_parts)});out center tags 1500;"
+    for ep in OVERPASS_ENDPOINTS:
+        try:
+            r = requests.post(ep, data={"data": ql}, headers=get_headers(), timeout=22)
+            if r.status_code != 200:
+                continue
+            elements = r.json().get("elements", [])
+            out = []
+            for el in elements:
+                tags = el.get("tags", {})
+                bname = str(tags.get("name", "")).strip()
+                if not bname:
+                    continue
+                if city and city.lower() not in str(tags.get("addr:city", "")).lower():
+                    continue
+                raw_web = tags.get("website") or tags.get("contact:website") or tags.get("url") or ""
+                raw_phone = tags.get("phone") or tags.get("contact:phone") or ""
+                web = normalize_website_url(raw_web) if is_valid_company_site(raw_web) else ""
+                phone = clean_phone(raw_phone)
+                if not web and not phone:
+                    continue
+                addr_parts = [
+                    " ".join(x for x in [tags.get("addr:housenumber", ""), tags.get("addr:street", "")] if x).strip(),
+                    tags.get("addr:city", "") or city,
+                    f"{tags.get('addr:state', code)} {tags.get('addr:postcode', '')}".strip(),
+                ]
+                rec = {
+                    "Business Name": bname,
+                    "Website": web,
+                    "Phone": phone,
+                    "Email": str(tags.get("email") or tags.get("contact:email") or "").lower().strip(),
+                    "LinkedIn": normalize_social_url(tags.get("contact:linkedin", ""), "li"),
+                    "Facebook": normalize_social_url(tags.get("contact:facebook") or tags.get("facebook", ""), "fb"),
+                    "Instagram": normalize_social_url(tags.get("contact:instagram") or tags.get("instagram", ""), "ig"),
+# ==============================================================================
+# 10. SQLITE MASTER VAULT PERSISTENCE & AGGREGATOR POLLUTION AUTO-REPAIR
+# ==============================================================================
+
+BIZ_DB_COLS = [
+    "domain", "business_name", "website", "email", "phone", "alt_phone", "phone_sources",
+    "linkedin", "facebook", "instagram", "other_socials", "verified", "location",
+    "state_code", "industry_tag", "updated_at", "first_seen", "last_verified",
+    "site_status", "site_latency_ms", "accuracy", "email_check",
+]
+SCAN_MERGE_FIELDS = ["email", "phone", "linkedin", "facebook", "instagram", "other_socials"]
+WHOLESALE_FIELDS = ["alt_phone", "phone_sources", "email_check", "accuracy", "site_latency_ms"]
+
+
+def _build_biz_upsert_sql():
+    sets = [
+        "business_name = COALESCE(NULLIF(excluded.business_name, ''), businesses.business_name)",
+        "website = COALESCE(NULLIF(excluded.website, ''), businesses.website)",
+        "verified = CASE WHEN excluded.verified IN ('', 'Not Scanned') THEN COALESCE(businesses.verified, excluded.verified) ELSE excluded.verified END",
+        "state_code = COALESCE(NULLIF(excluded.state_code, ''), businesses.state_code)",
+        "industry_tag = CASE WHEN instr(businesses.industry_tag, excluded.industry_tag) > 0 THEN businesses.industry_tag ELSE trim(businesses.industry_tag || ',' || excluded.industry_tag, ',') END",
+        "first_seen = COALESCE(businesses.first_seen, excluded.first_seen)",
+        "last_verified = COALESCE(NULLIF(excluded.last_verified, ''), businesses.last_verified)",
+        "site_status = COALESCE(NULLIF(excluded.site_status, ''), businesses.site_status)",
+        "updated_at = excluded.updated_at",
+    ]
+    for f in SCAN_MERGE_FIELDS:
+        sets.append(
+            f"{f} = CASE WHEN excluded.last_verified != '' "
+            f"THEN COALESCE(NULLIF(excluded.{f}, ''), businesses.{f}) "
+            f"ELSE COALESCE(NULLIF(businesses.{f}, ''), excluded.{f}) END"
+        )
+    for f in WHOLESALE_FIELDS:
+        sets.append(
+            f"{f} = CASE WHEN excluded.last_verified != '' THEN excluded.{f} "
+            f"ELSE COALESCE(businesses.{f}, excluded.{f}) END"
+        )
+    marks = ", ".join("?" * len(BIZ_DB_COLS))
+    return (
+        f"INSERT INTO businesses ({', '.join(BIZ_DB_COLS)}) VALUES ({marks}) "
+        f"ON CONFLICT(domain) DO UPDATE SET {', '.join(sets)}"
+    )
+
+
+BIZ_UPSERT_SQL = _build_biz_upsert_sql()
+
+PEOPLE_UPSERT_SQL = """
+    INSERT INTO people (
+        pkey, biz_key, business_name, website, person_name, title, email, email_status,
+        linkedin, facebook, instagram, threads, phone, phone_source, source, source_url,
+        confidence, state_code, location, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(pkey) DO UPDATE SET
+        title = COALESCE(NULLIF(excluded.title, ''), people.title),
+        email = COALESCE(NULLIF(excluded.email, ''), people.email),
+        email_status = COALESCE(NULLIF(excluded.email_status, ''), people.email_status),
+        linkedin = COALESCE(NULLIF(excluded.linkedin, ''), people.linkedin),
+        facebook = COALESCE(NULLIF(excluded.facebook, ''), people.facebook),
+        instagram = COALESCE(NULLIF(excluded.instagram, ''), people.instagram),
+        threads = COALESCE(NULLIF(excluded.threads, ''), people.threads),
+        phone = CASE WHEN COALESCE(people.phone, '') = '' THEN excluded.phone ELSE people.phone END,
+        phone_source = CASE WHEN COALESCE(people.phone, '') = '' THEN excluded.phone_source ELSE people.phone_source END,
+        source_url = COALESCE(NULLIF(excluded.source_url, ''), people.source_url),
+        confidence = MIN(100, MAX(people.confidence, excluded.confidence)
+            + CASE WHEN instr(people.source, excluded.source) > 0 THEN 0 ELSE 10 END),
+        source = CASE
+            WHEN instr(people.source, excluded.source) > 0 THEN people.source
+            ELSE people.source || ' + ' || excluded.source
+        END,
+        updated_at = excluded.updated_at
+"""
+
+
+def _ensure_columns(conn, table, cols):
+    have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+    for name, typ in cols:
+        if name not in have:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {typ}")
+
+
+def get_db_conn():
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS businesses (
+            domain TEXT PRIMARY KEY,
+            business_name TEXT,
+            website TEXT,
+            email TEXT,
+            phone TEXT,
+            linkedin TEXT,
+            facebook TEXT,
+            instagram TEXT,
+            other_socials TEXT,
+            verified TEXT,
+            location TEXT,
+            state_code TEXT,
+            industry_tag TEXT,
+            updated_at TEXT
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS people (
+            pkey TEXT PRIMARY KEY,
+            biz_key TEXT,
+            business_name TEXT,
+            website TEXT,
+            person_name TEXT,
+            title TEXT,
+            email TEXT,
+            email_status TEXT,
+            linkedin TEXT,
+            phone TEXT,
+            source TEXT,
+            source_url TEXT,
+            confidence INTEGER,
+            state_code TEXT,
+            location TEXT,
+            updated_at TEXT
+        )
+    """)
+    _ensure_columns(conn, "businesses", [
+        ("alt_phone", "TEXT"), ("phone_sources", "TEXT"), ("first_seen", "TEXT"),
+        ("last_verified", "TEXT"), ("site_status", "TEXT"), ("site_latency_ms", "INTEGER"),
+        ("accuracy", "INTEGER"), ("email_check", "TEXT"),
+    ])
+    _ensure_columns(conn, "people", [
+        ("facebook", "TEXT"), ("instagram", "TEXT"), ("threads", "TEXT"),
+        ("phone_source", "TEXT"), ("li_checked", "INTEGER DEFAULT 0"),
+    ])
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_biz_state ON businesses(state_code)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_biz_status ON businesses(site_status)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_people_state ON people(state_code)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_people_biz ON people(biz_key)")
+    conn.commit()
+    return conn
+
+
+def repair_aggregator_pollution():
+    """
+    Cleans legacy rows in SQLite where directory/aggregator URLs (e.g. linktr.ee, zoom.us,
+    hub.biz, vagaro.com, groupon.com) were stored as primary business domains.
+    """
+    conn = get_db_conn()
+    rows = conn.execute("SELECT domain, business_name, location FROM businesses").fetchall()
+    bad_domains = [d for d, _, _ in rows if d and is_aggregator_host(d)]
+    if not bad_domains:
+        conn.close()
+        return 0
+    repaired = 0
+    for old_dom in bad_domains:
+        conn.execute("DELETE FROM people WHERE biz_key = ?", (old_dom,))
+        row = conn.execute("SELECT business_name, location FROM businesses WHERE domain = ?", (old_dom,)).fetchone()
+        if row:
+            nk = re.sub(r"[^a-z0-9]", "", str(row[0] or "").lower())
+            new_key = f"local_{nk}_{str(row[1] or '')[:35]}"
+            conn.execute(
+                """
+                UPDATE OR IGNORE businesses
+                SET domain = ?, website = '', site_status = 'No Website',
+                    linkedin = '', facebook = '', instagram = '', other_socials = '',
+                    email = '', email_check = '', last_verified = '', verified = 'Phone Only'
+                WHERE domain = ?
+                """,
+                (new_key, old_dom),
+            )
+            conn.execute("DELETE FROM businesses WHERE domain = ?", (old_dom,))
+            repaired += 1
+    conn.commit()
+    conn.close()
+    return repaired
+
+
+def compute_biz_key(r):
+    site = str(r.get("Website", "") or "").strip()
+    if site and is_valid_company_site(site):
+        dom = root_domain(site)
+        if dom:
+            return dom
+    nk = re.sub(r"[^a-z0-9]", "", str(r.get("Business Name", "")).lower())
+    return f"local_{nk}_{str(r.get('Location', ''))[:35]}"
+
+
+def save_businesses_to_vault(records, state_code="", industry_tag=""):
+    if not records:
+        return 0
+    now = datetime.utcnow().isoformat()
+    today = now[:10]
+    tag = industry_tag.lower().strip()
+    rows = []
+    for r in records:
+        score = r.get("Confidence Score")
+        lat = r.get("Site Latency (ms)")
+        raw_site = str(r.get("Website", "") or "").strip()
+        clean_ws = raw_site if (raw_site and is_valid_company_site(raw_site)) else ""
+        rows.append((
+            compute_biz_key(r),
+            r.get("Business Name", ""),
+            clean_ws,
+            r.get("Email", ""),
+            r.get("Phone", ""),
+            r.get("Alt Phone", ""),
+            r.get("Phone Sources", ""),
+            r.get("LinkedIn", ""),
+            r.get("Facebook", ""),
+            r.get("Instagram", ""),
+            r.get("Other Socials", ""),
+            r.get("Verified", ""),
+            r.get("Location", ""),
+            r.get("_state") or state_code,
+            tag,
+            now,
+            today,
+            r.get("Last Verified", ""),
+            r.get("Website Status", ""),
+            int(lat) if str(lat).isdigit() else None,
+            int(score) if str(score).isdigit() else None,
+            r.get("Email Check", ""),
+        ))
+    conn = get_db_conn()
+    conn.executemany(BIZ_UPSERT_SQL, rows)
+    conn.commit()
+    conn.close()
+    return len(rows)
+
+
+def save_people_to_vault(records, state_code=""):
+    now = datetime.utcnow().isoformat()
+    rows = []
+    for r in records:
+        people = r.get("_people") or []
+        if not people:
+            continue
+        key = compute_biz_key(r)
+        st_code = r.get("_state") or state_code
+        raw_site = str(r.get("Website", "") or "").strip()
+        clean_ws = raw_site if (raw_site and is_valid_company_site(raw_site)) else ""
+        for p in people:
