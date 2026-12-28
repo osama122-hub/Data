@@ -1508,6 +1508,31 @@ def run_full_discovery(industry, location, deep_places=True, max_grid_cities=16)
     ordered = sorted(dedup.values(), key=lambda x: (0 if x.get("Website") else 1, x.get("Business Name", "")))
     return ordered, state_code, len(q_pairs), list(dict.fromkeys(errs))
 
+def safe_enrich_business(biz, deep_social_search=True):
+    try:
+        return enrich_single_business(biz, deep_social_search=deep_social_search)
+    except Exception:
+        for k in ("Email", "LinkedIn", "Facebook", "Instagram", "Other Socials"):
+            biz.setdefault(k, "")
+        biz.setdefault("Website Status", "Unreachable" if biz.get("Website") else "No Website")
+        biz["Verified"] = "Contact Only"
+        biz["Last Verified"] = datetime.utcnow().strftime("%Y-%m-%d")
+        biz["Confidence Score"] = score_business(biz)
+        return biz
+
+
+def enrich_batch(candidates, progress_cb=None, workers=48, deep_social_search=True):
+    out, total = list(), len(candidates)
+    if not total:
+        return out
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = [pool.submit(safe_enrich_business, c, deep_social_search) for c in candidates]
+        for idx, fut in enumerate(as_completed(futs), 1):
+            out.append(fut.result())
+            if progress_cb:
+                progress_cb(idx, total)
+    return out
+
 # ==============================================================================
 # 10. SQLITE MASTER VAULT PERSISTENCE & AGGREGATOR POLLUTION AUTO-REPAIR
 # ==============================================================================
