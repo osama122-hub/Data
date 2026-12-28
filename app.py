@@ -77,10 +77,12 @@ DISCOVERY_TIME_BUDGET = 150
 WEB_SEARCH_URL = "https://serper.dev"
 MAP_SEARCH_URL = "https://serper.dev"
 NPI_API_URL = "https://hhs.gov"
-OVERPASS_ENDPOINTS = [
+OVERTURE_STAC_URL = "https://overturemaps.org"
+OVERPASS_ENDPOINTS = (
     "https://overpass-api.de",
     "https://kumi.systems",
-]
+    "https://mail.ru",
+)
 
 USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
