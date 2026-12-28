@@ -863,7 +863,7 @@ def _pick_overture_source(con):
     try:
         con.execute("INSTALL spatial")
         con.execute("LOAD spatial")
-        con.execute("ATTACH 'https://overturemaps.org' AS overture (READ_ONLY)")
+        con.execute("ATTACH 'https://stac.overturemaps.org/latest.ddb' AS overture (READ_ONLY)")
         con.execute("SELECT 1 FROM overture.place LIMIT 1")
         return "overture.place"
     except Exception:
@@ -997,7 +997,6 @@ def fetch_osm_overpass_places(industry, state_code, city="", errs=None):
         return []
 
     x0, y0, x1, y1 = STATE_BBOX[code]
-    # Use a focused central sub-box for large states so Overpass responds quickly
     cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
     dx = min((x1 - x0) / 2.0, 2.2)
     dy = min((y1 - y0) / 2.0, 1.8)
@@ -1041,7 +1040,6 @@ def fetch_osm_overpass_places(industry, state_code, city="", errs=None):
                     "Email": str(tags.get("email") or tags.get("contact:email") or "").lower().strip(),
                     "LinkedIn": normalize_social_url(tags.get("contact:linkedin", ""), "li"),
                     "Facebook": normalize_social_url(tags.get("contact:facebook") or tags.get("facebook", ""), "fb"),
-                    "Instagram": normalize_social_url(tags.get("contact:instagram") or tags.get("instagram", ""), "ig"),
 # ==============================================================================
 # 10. SQLITE MASTER VAULT PERSISTENCE & AGGREGATOR POLLUTION AUTO-REPAIR
 # ==============================================================================
@@ -1149,19 +1147,6 @@ def get_db_conn():
             biz_key TEXT,
             business_name TEXT,
             website TEXT,
-            person_name TEXT,
-            title TEXT,
-            email TEXT,
-            email_status TEXT,
-            linkedin TEXT,
-            phone TEXT,
-            source TEXT,
-            source_url TEXT,
-            confidence INTEGER,
-            state_code TEXT,
-            location TEXT,
-            updated_at TEXT
-        )
     """)
     _ensure_columns(conn, "businesses", [
         ("alt_phone", "TEXT"), ("phone_sources", "TEXT"), ("first_seen", "TEXT"),
