@@ -1027,6 +1027,7 @@ def web_dork_search(query, max_results=8):
     key = get_serper_key()
 
 # ==============================================================================
+# ==============================================================================
 # 9. MULTI-SOURCE HIGH-VOLUME DISCOVERY ENGINE (OVERTURE + OSM + WEB + NPI)
 # ==============================================================================
 
@@ -1038,21 +1039,19 @@ INDUSTRY_STOP_WORDS = {
     "agency", "and", "the", "inc", "practice", "firm", "provider", "providers", "center",
 }
 
-
 def is_listicle_title(name):
     s = str(name or "").strip()
     return bool(LISTICLE_PREFIX_RE.search(s) or LISTICLE_NUM_RE.search(s))
-
 
 def resolve_location_grid(loc_input):
     raw = str(loc_input or "").strip()
     low = raw.lower()
     if low in STATE_HUBS:
         code, hubs = STATE_HUBS[low]
-        return True, code, hubs
+        return True, code, list(hubs)
     for _, (code, hubs) in STATE_HUBS.items():
         if low == code.lower():
-            return True, code, hubs
+            return True, code, list(hubs)
     parts = [x.strip() for x in raw.split(",")]
     st_code = parts[1].upper() if len(parts) == 2 and len(parts[1]) == 2 else ""
     city = parts[0]
@@ -1069,17 +1068,15 @@ def resolve_location_grid(loc_input):
     ]
     return False, st_code, sub_grid
 
-
 def _word_hits_category(w, tokens):
     if w in tokens or w + "s" in tokens or w.rstrip("s") in tokens:
         return True
     return len(w) >= 5 and any(len(t) >= 5 and t[:5] == w[:5] for t in tokens)
 
-
 def get_overture_stems(industry):
     key = industry.lower().strip()
     if key in INDUSTRY_STEMS:
-        return INDUSTRY_STEMS[key], False
+        return list(INDUSTRY_STEMS[key]), False
     words = [w for w in re.split(r"[^a-z0-9]+", key) if len(w) > 2 and w not in INDUSTRY_STOP_WORDS]
     best, best_n = None, 0
     for cat in INDUSTRY_STEMS:
@@ -1088,13 +1085,12 @@ def get_overture_stems(industry):
         if n > best_n:
             best, best_n = cat, n
     if best and words and best_n == len(words):
-        return INDUSTRY_STEMS[best], False
-    stems = ["_".join(words)] + (words if len(words) == 1 else [])
+        return list(INDUSTRY_STEMS[best]), False
+    stems = ["_".join(words)] + (words if len(words) == 1 else list())
     stems = [s for s in dict.fromkeys(stems) if s]
     if not stems:
         stems = [re.sub(r"[^a-z0-9]+", "_", key).strip("_")]
     return stems, True
-
 
 def _connect_duckdb():
     con = duckdb.connect()
@@ -1104,7 +1100,6 @@ def _connect_duckdb():
     con.execute("LOAD httpfs")
     con.execute("SET s3_region='us-west-2'")
     return con
-
 
 def _pick_overture_source(con):
     try:
@@ -1117,11 +1112,10 @@ def _pick_overture_source(con):
         path = f"s3://overturemaps-us-west-2/release/{FALLBACK_RELEASE}/theme=places/type=place/*"
         return f"read_parquet('{path}', hive_partitioning=1)"
 
-
 def _split_overture_socials(urls):
     s = {"LinkedIn": "", "Facebook": "", "Instagram": "", "Other Socials": ""}
-    other = []
-    for u in urls or []:
+    other = list()
+    for u in urls or list():
         kind = classify_social_url(u)
         if not kind:
             continue
@@ -1139,11 +1133,10 @@ def _split_overture_socials(urls):
     s["Other Socials"] = ", ".join(dict.fromkeys(other))[:250]
     return s
 
-
 def fetch_overture_places(industry, state_code, city="", limit=25000):
     code = (state_code or "").upper()
     if code not in STATE_BBOX:
-        return []
+        return list()
     x0, y0, x1, y1 = STATE_BBOX[code]
     stems, custom = get_overture_stems(industry)
     con = _connect_duckdb()
@@ -1159,7 +1152,7 @@ def fetch_overture_places(industry, state_code, city="", limit=25000):
     if "confidence" in cols:
         fresh_sql += "AND coalesce(confidence, 1) >= 0.35"
 
-    conds = []
+    conds = list()
     for s in stems:
         s_clean = re.sub(r"[^a-z0-9_]", "", s.lower())
         if not s_clean:
@@ -1171,43 +1164,42 @@ def fetch_overture_places(industry, state_code, city="", limit=25000):
 
     if not conds:
         con.close()
-        return []
+        return list()
 
-    params = []
+    params = list()
     city_sql = ""
     if city:
         city_sql = "AND addresses[1].locality ILIKE ?"
         params.append(city.strip())
 
-    sql = f"""
-        SELECT names.primary, websites, phones, {emails_col}, {socials_col},
-               addresses[1].freeform, addresses[1].locality,
-               addresses[1].region, addresses[1].postcode
-        FROM {src}
-        WHERE bbox.xmin BETWEEN {x0 - 0.25} AND {x1 + 0.25}
-          AND bbox.ymin BETWEEN {y0 - 0.25} AND {y1 + 0.25}
-          AND addresses[1].country = 'US'
-          AND addresses[1].region IN ('{code}', 'US-{code}')
-          {city_sql}
-          {fresh_sql}
-          AND ({' OR '.join(conds)})
-          AND (coalesce(len(websites), 0) > 0 OR coalesce(len(phones), 0) > 0)
-        LIMIT {int(limit)}
-    """
+    sql = (
+        f"SELECT names.primary, websites, phones, {emails_col}, {socials_col}, "
+        f"addresses[1].freeform, addresses[1].locality, "
+        f"addresses[1].region, addresses[1].postcode "
+        f"FROM {src} "
+        f"WHERE bbox.xmin BETWEEN {x0 - 0.25} AND {x1 + 0.25} "
+        f"AND bbox.ymin BETWEEN {y0 - 0.25} AND {y1 + 0.25} "
+        f"AND addresses[1].country = 'US' "
+        f"AND addresses[1].region IN ('{code}', 'US-{code}') "
+        f"{city_sql} {fresh_sql} "
+        f"AND ({' OR '.join(conds)}) "
+        f"AND (coalesce(len(websites), 0) > 0 OR coalesce(len(phones), 0) > 0) "
+        f"LIMIT {int(limit)}"
+    )
     rows = con.execute(sql, params).fetchall()
     con.close()
 
-    out = []
+    out = list()
     for name, webs, phs, ems, socs, free, loc, reg, zp in rows:
         if not name:
             continue
         phone = ""
-        for p in phs or []:
+        for p in phs or list():
             phone = clean_phone(p)
             if phone:
                 break
         valid_site = ""
-        for w in webs or []:
+        for w in webs or list():
             if is_valid_company_site(w):
                 valid_site = normalize_website_url(w)
                 break
@@ -1217,18 +1209,16 @@ def fetch_overture_places(industry, state_code, city="", limit=25000):
             "Website": valid_site,
             "Phone": phone,
             "Email": (ems[0].lower().strip() if ems and ems[0] else ""),
-            "Location": ", ".join(x for x in [free, loc, f"{region} {zp or ''}".strip()] if x),
+            "Location": ", ".join(x for x in (free, loc, f"{region} {zp or ''}".strip()) if x),
             "Source": "Overture",
         }
         rec.update(_split_overture_socials(socs))
         out.append(rec)
     return out
-
-
 def fetch_osm_overpass_places(industry, state_code, city="", errs=None):
     code = (state_code or "").upper()
     if code not in STATE_BBOX:
-        return []
+        return list()
     key = industry.lower().strip()
     tag_filters = OSM_TAG_FILTERS.get(key)
     if not tag_filters:
@@ -1237,7 +1227,7 @@ def fetch_osm_overpass_places(industry, state_code, city="", errs=None):
                 tag_filters = tags
                 break
     if not tag_filters:
-        return []
+        return list()
 
     x0, y0, x1, y1 = STATE_BBOX[code]
     cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
@@ -1245,7 +1235,7 @@ def fetch_osm_overpass_places(industry, state_code, city="", errs=None):
     dy = min((y1 - y0) / 2.0, 1.8)
     bbox_str = f"{cy - dy:.3f},{cx - dx:.3f},{cy + dy:.3f},{cx + dx:.3f}"
 
-    union_parts = []
+    union_parts = list()
     for tf in tag_filters[:4]:
         union_parts.append(f"node{tf}({bbox_str});")
         union_parts.append(f"way{tf}({bbox_str});")
@@ -1256,8 +1246,8 @@ def fetch_osm_overpass_places(industry, state_code, city="", errs=None):
             r = requests.post(ep, data={"data": ql}, headers=get_headers(), timeout=22)
             if r.status_code != 200:
                 continue
-            elements = r.json().get("elements", [])
-            out = []
+            elements = r.json().get("elements", list())
+            out = list()
             for el in elements:
                 tags = el.get("tags", {})
                 bname = str(tags.get("name", "")).strip()
@@ -1271,11 +1261,11 @@ def fetch_osm_overpass_places(industry, state_code, city="", errs=None):
                 phone = clean_phone(raw_phone)
                 if not web and not phone:
                     continue
-                addr_parts = [
-                    " ".join(x for x in [tags.get("addr:housenumber", ""), tags.get("addr:street", "")] if x).strip(),
+                addr_parts = (
+                    " ".join(x for x in (tags.get("addr:housenumber", ""), tags.get("addr:street", "")) if x).strip(),
                     tags.get("addr:city", "") or city,
                     f"{tags.get('addr:state', code)} {tags.get('addr:postcode', '')}".strip(),
-                ]
+                )
                 rec = {
                     "Business Name": bname,
                     "Website": web,
@@ -1292,11 +1282,10 @@ def fetch_osm_overpass_places(industry, state_code, city="", errs=None):
             return out
         except Exception:
             continue
-    return []
-
+    return list()
 
 def _ddg_discovery_query(q, city_label, errs):
-    out = []
+    out = list()
     try:
         time.sleep(random.uniform(0.15, 0.45))
         with DDGS() as d:
@@ -1315,15 +1304,14 @@ def _ddg_discovery_query(q, city_label, errs):
         errs.append(f"DDGS: {type(e).__name__}")
     return out
 
-
 def _serper_discovery_query(q, city_label, deep_places, serper_key, errs):
-    out = []
+    out = list()
     hdrs = {"X-API-KEY": serper_key, "Content-Type": "application/json"}
     r = requests.post(WEB_SEARCH_URL, headers=hdrs, json={"q": q, "gl": "us", "hl": "en", "num": 20}, timeout=10)
     if r.status_code != 200:
         errs.append(f"Serper HTTP {r.status_code}")
         return None
-    for it in r.json().get("organic", []):
+    for it in r.json().get("organic", list()):
         lk = it.get("link", "")
         tt = re.split(r"[|\-\u2013\u2014:]", it.get("title", ""))[0].strip()
         if lk and is_valid_company_site(lk) and not is_listicle_title(tt):
@@ -1333,12 +1321,13 @@ def _serper_discovery_query(q, city_label, deep_places, serper_key, errs):
                 "Phone": clean_phone(it.get("snippet", "")),
                 "Location": city_label,
             })
-    for pg in ([1, 2] if deep_places else [1]):
+    pages_to_fetch = (1, 2) if deep_places else (1,)
+    for pg in pages_to_fetch:
         payload = {"q": q, "gl": "us", "hl": "en"}
         if pg > 1:
             payload["page"] = pg
         rm = requests.post(MAP_SEARCH_URL, headers=hdrs, json=payload, timeout=10).json()
-        for it in rm.get("places", []):
+        for it in rm.get("places", list()):
             ws = it.get("website", "")
             bname = it.get("title", "").strip()
             if not bname:
@@ -1352,7 +1341,6 @@ def _serper_discovery_query(q, city_label, deep_places, serper_key, errs):
             })
     return out
 
-
 def _web_discovery_worker(q, city_label, deep_places, errs):
     skey = get_serper_key()
     if skey:
@@ -1364,13 +1352,11 @@ def _web_discovery_worker(q, city_label, deep_places, errs):
             errs.append(f"Serper: {type(e).__name__}")
     return _ddg_discovery_query(q, city_label, errs)
 
-
 def _tidy_npi_name(s):
     return " ".join(w if (w.isupper() and len(w) <= 3) else w.capitalize() for w in str(s).split())
 
-
 def _npi_single_query(tax, city, state_code, errs):
-    out = []
+    out = list()
     params = {"version": "2.1", "enumeration_type": "NPI-2", "taxonomy_description": tax, "city": city, "limit": 200}
     if state_code:
         params["state"] = state_code
@@ -1379,17 +1365,17 @@ def _npi_single_query(tax, city, state_code, errs):
     except Exception as e:
         errs.append(f"NPI: {type(e).__name__}")
         return out
-    for it in data.get("results", []):
+    for it in data.get("results", list()):
         b = it.get("basic", {})
         org = str(b.get("organization_name", "")).strip()
         if not org:
             continue
-        addrs = it.get("addresses", [])
+        addrs = it.get("addresses", list())
         ad = next((a for a in addrs if a.get("address_purpose") == "LOCATION"), addrs[0] if addrs else {})
         zip5 = str(ad.get("postal_code", ""))[:5]
-        loc_parts = [ad.get("address_1", ""), ad.get("city", ""), f"{ad.get('state', '')} {zip5}".strip()]
+        loc_parts = (ad.get("address_1", ""), ad.get("city", ""), f"{ad.get('state', '')} {zip5}".strip())
         loc = ", ".join(x for x in loc_parts if x) or city
-        people = []
+        people = list()
         auth_name = f"{b.get('authorized_official_first_name', '')} {b.get('authorized_official_last_name', '')}".strip()
         if auth_name:
             people.append({
@@ -1415,12 +1401,11 @@ def _npi_single_query(tax, city, state_code, errs):
         })
     return out
 
-
 def fetch_npi_registry_supplement(industry, state_code, cities, errs):
     low = industry.lower()
     if not any(k in low for k in HEALTH_KEYWORDS):
-        return []
-    taxes = ["Clinic/Center", "General Acute Care Hospital"]
+        return list()
+    taxes = ("Clinic/Center", "General Acute Care Hospital")
     for keys, vals in NPI_TAXONOMY_MAP:
         if any(k in low for k in keys):
             taxes = vals
@@ -1431,12 +1416,11 @@ def fetch_npi_registry_supplement(industry, state_code, cities, errs):
         if not c.startswith(("North ", "South ", "East ", "West ", "Downtown ", "Midtown ", "Central "))
     ][:10]
     jobs = [(t, c) for c in clean_cities for t in taxes][:18]
-    out = []
+    out = list()
     with ThreadPoolExecutor(max_workers=6) as pool:
         for res in pool.map(lambda j: _npi_single_query(j[0], j[1], state_code, errs), jobs):
             out.extend(res)
     return out
-
 
 def merge_npi_officials_into_businesses(dedup_map):
     npi_by_phone = {}
@@ -1449,82 +1433,10 @@ def merge_npi_officials_into_businesses(dedup_map):
             continue
         match = npi_by_phone.get(digits10(it["Phone"]))
         if match and id(match) not in merged_ids and (name_tokens(it["Business Name"]) & name_tokens(match["Business Name"])):
-            it["_people"] = list(it.get("_people", [])) + match["_people"]
+            it["_people"] = list(it.get("_people", list())) + match["_people"]
             it["_npi_phone"] = match["Phone"]
             merged_ids.add(id(match))
     return {k: v for k, v in dedup_map.items() if id(v) not in merged_ids}
-
-
-def run_full_discovery(industry, location, deep_places=True, max_grid_cities=16):
-    is_state, state_code, cities = resolve_location_grid(location)
-    categories = resolve_industry_categories(industry)
-
-    q_pairs = []
-    limit_cities = cities[:max_grid_cities] if deep_places else cities[:10]
-    for i, city_lbl in enumerate(limit_cities):
-        cat_term = categories[i % len(categories)]
-        q_pairs.append((f"{cat_term} in {city_lbl}", city_lbl))
-        if deep_places and i < 6:
-            alt_cat = categories[(i + 1) % len(categories)]
-            if alt_cat != cat_term:
-                q_pairs.append((f"{alt_cat} in {city_lbl}", city_lbl))
-
-    city_filter = "" if is_state else location.split(",")[0].strip()
-    errs, raw = [], []
-
-    def _overture_job():
-        try:
-            rows = fetch_overture_places(industry, state_code, city_filter, limit=25000)
-            for r in rows:
-                if r["Website"] and not is_valid_company_site(r["Website"]):
-                    r["Website"] = ""
-            return rows
-        except Exception as e:
-            errs.append(f"Overture: {type(e).__name__}: {e}")
-            return []
-
-    pool = ThreadPoolExecutor(max_workers=24)
-    futs = [
-        pool.submit(_overture_job),
-        pool.submit(fetch_osm_overpass_places, industry, state_code, city_filter, errs),
-        pool.submit(fetch_npi_registry_supplement, industry, state_code, cities, errs),
-    ]
-    for q, label in q_pairs:
-        futs.append(pool.submit(_web_discovery_worker, q, label, deep_places, errs))
-
-    try:
-        for f in as_completed(futs, timeout=DISCOVERY_TIME_BUDGET):
-            try:
-                raw.extend(f.result())
-            except Exception as e:
-                errs.append(f"Source warning: {type(e).__name__}")
-    except FutTimeout:
-        errs.append("Some slow sources timed out and were skipped.")
-    pool.shutdown(wait=False, cancel_futures=True)
-
-    dedup = {}
-    for it in raw:
-        site = it.get("Website", "")
-        d = root_domain(site) if site and is_valid_company_site(site) else ""
-        nk = re.sub(r"[^a-z0-9]", "", str(it.get("Business Name", "")).lower())
-        if not d and not nk:
-            continue
-        key = d if d else f"local_{nk}_{str(it.get('Location', ''))[:35]}"
-        if key in dedup:
-            existing = dedup[key]
-            if not existing.get("Phone") and it.get("Phone"):
-                existing["Phone"] = it["Phone"]
-            if not existing.get("Website") and d:
-                existing["Website"] = site
-            for sc_col in ("LinkedIn", "Facebook", "Instagram", "Other Socials", "Email"):
-                if not existing.get(sc_col) and it.get(sc_col):
-                    existing[sc_col] = it[sc_col]
-            continue
-        dedup[key] = it
-
-    dedup = merge_npi_officials_into_businesses(dedup)
-    ordered = sorted(dedup.values(), key=lambda x: (0 if x.get("Website") else 1, x.get("Business Name", "")))
-    return ordered, state_code, len(q_pairs), list(dict.fromkeys(errs))
 
 
 # ==============================================================================
