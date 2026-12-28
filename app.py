@@ -261,7 +261,6 @@ STATE_HUBS = {
     "utah": ("UT", ("Salt Lake City, UT", "West Valley City, UT", "West Jordan, UT", "Provo, UT", "Sandy, UT", "Orem, UT", "Ogden, UT", "St. George, UT", "Layton, UT", "South Jordan, UT")),
     "vermont": ("VT", ("Burlington, VT", "South Burlington, VT", "Rutland, VT", "Barre, VT", "Montpelier, VT")),
 
-
 # ==============================================================================
 # 3. EXPANDED INDUSTRY TAXONOMY, OVERTURE STEMS & OSM TAGS
 # ==============================================================================
