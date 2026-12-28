@@ -1209,3 +1209,224 @@ def merge_npi_officials_into_businesses(dedup_map):
 
 
 def run_full_discovery(industry, location, deep_places=True, max_grid_cities=16):
+# ==============================================================================
+# 10. SQLITE MASTER VAULT PERSISTENCE & AGGREGATOR POLLUTION AUTO-REPAIR
+# ==============================================================================
+
+BIZ_DB_COLS = [
+    "domain", "business_name", "website", "email", "phone", "alt_phone", "phone_sources",
+    "linkedin", "facebook", "instagram", "other_socials", "verified", "location",
+    "state_code", "industry_tag", "updated_at", "first_seen", "last_verified",
+    "site_status", "site_latency_ms", "accuracy", "email_check",
+]
+SCAN_MERGE_FIELDS = ["email", "phone", "linkedin", "facebook", "instagram", "other_socials"]
+WHOLESALE_FIELDS = ["alt_phone", "phone_sources", "email_check", "accuracy", "site_latency_ms"]
+
+
+def _build_biz_upsert_sql():
+    sets = [
+        "business_name = COALESCE(NULLIF(excluded.business_name, ''), businesses.business_name)",
+        "website = COALESCE(NULLIF(excluded.website, ''), businesses.website)",
+        "verified = CASE WHEN excluded.verified IN ('', 'Not Scanned') THEN COALESCE(businesses.verified, excluded.verified) ELSE excluded.verified END",
+        "state_code = COALESCE(NULLIF(excluded.state_code, ''), businesses.state_code)",
+        "industry_tag = CASE WHEN instr(businesses.industry_tag, excluded.industry_tag) > 0 THEN businesses.industry_tag ELSE trim(businesses.industry_tag || ',' || excluded.industry_tag, ',') END",
+        "first_seen = COALESCE(businesses.first_seen, excluded.first_seen)",
+        "last_verified = COALESCE(NULLIF(excluded.last_verified, ''), businesses.last_verified)",
+        "site_status = COALESCE(NULLIF(excluded.site_status, ''), businesses.site_status)",
+        "updated_at = excluded.updated_at",
+    ]
+    for f in SCAN_MERGE_FIELDS:
+        sets.append(
+            f"{f} = CASE WHEN excluded.last_verified != '' "
+            f"THEN COALESCE(NULLIF(excluded.{f}, ''), businesses.{f}) "
+            f"ELSE COALESCE(NULLIF(businesses.{f}, ''), excluded.{f}) END"
+        )
+    for f in WHOLESALE_FIELDS:
+        sets.append(
+            f"{f} = CASE WHEN excluded.last_verified != '' THEN excluded.{f} "
+            f"ELSE COALESCE(businesses.{f}, excluded.{f}) END"
+        )
+    marks = ", ".join("?" * len(BIZ_DB_COLS))
+    return (
+        f"INSERT INTO businesses ({', '.join(BIZ_DB_COLS)}) VALUES ({marks}) "
+        f"ON CONFLICT(domain) DO UPDATE SET {', '.join(sets)}"
+    )
+
+
+BIZ_UPSERT_SQL = _build_biz_upsert_sql()
+
+PEOPLE_UPSERT_SQL = (
+    "INSERT INTO people ("
+    "pkey, biz_key, business_name, website, person_name, title, email, email_status, "
+    "linkedin, facebook, instagram, threads, phone, phone_source, source, source_url, "
+    "confidence, state_code, location, updated_at"
+    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+    "ON CONFLICT(pkey) DO UPDATE SET "
+    "title = COALESCE(NULLIF(excluded.title, ''), people.title), "
+    "email = COALESCE(NULLIF(excluded.email, ''), people.email), "
+    "email_status = COALESCE(NULLIF(excluded.email_status, ''), people.email_status), "
+    "linkedin = COALESCE(NULLIF(excluded.linkedin, ''), people.linkedin), "
+    "facebook = COALESCE(NULLIF(excluded.facebook, ''), people.facebook), "
+    "instagram = COALESCE(NULLIF(excluded.instagram, ''), people.instagram), "
+    "threads = COALESCE(NULLIF(excluded.threads, ''), people.threads), "
+    "phone = CASE WHEN COALESCE(people.phone, '') = '' THEN excluded.phone ELSE people.phone END, "
+    "phone_source = CASE WHEN COALESCE(people.phone, '') = '' THEN excluded.phone_source ELSE people.phone_source END, "
+    "source_url = COALESCE(NULLIF(excluded.source_url, ''), people.source_url), "
+    "confidence = MIN(100, MAX(people.confidence, excluded.confidence) "
+    "+ CASE WHEN instr(people.source, excluded.source) > 0 THEN 0 ELSE 10 END), "
+    "source = CASE WHEN instr(people.source, excluded.source) > 0 THEN people.source "
+    "ELSE people.source || ' + ' || excluded.source END, "
+    "updated_at = excluded.updated_at"
+)
+
+
+def _ensure_columns(conn, table, cols):
+    have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+    for name, typ in cols:
+        if name not in have:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {typ}")
+
+
+def get_db_conn():
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS businesses ("
+        "domain TEXT PRIMARY KEY, business_name TEXT, website TEXT, email TEXT, phone TEXT, "
+        "linkedin TEXT, facebook TEXT, instagram TEXT, other_socials TEXT, verified TEXT, "
+        "location TEXT, state_code TEXT, industry_tag TEXT, updated_at TEXT)"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS people ("
+        "pkey TEXT PRIMARY KEY, biz_key TEXT, business_name TEXT, website TEXT, "
+        "person_name TEXT, title TEXT, email TEXT, email_status TEXT, linkedin TEXT, "
+        "phone TEXT, source TEXT, source_url TEXT, confidence INTEGER, state_code TEXT, "
+        "location TEXT, updated_at TEXT)"
+    )
+    _ensure_columns(conn, "businesses", [
+        ("alt_phone", "TEXT"), ("phone_sources", "TEXT"), ("first_seen", "TEXT"),
+        ("last_verified", "TEXT"), ("site_status", "TEXT"), ("site_latency_ms", "INTEGER"),
+        ("accuracy", "INTEGER"), ("email_check", "TEXT"),
+    ])
+    _ensure_columns(conn, "people", [
+        ("facebook", "TEXT"), ("instagram", "TEXT"), ("threads", "TEXT"),
+        ("phone_source", "TEXT"), ("li_checked", "INTEGER DEFAULT 0"),
+    ])
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_biz_state ON businesses(state_code)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_biz_status ON businesses(site_status)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_people_state ON people(state_code)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_people_biz ON people(biz_key)")
+    conn.commit()
+    return conn
+
+
+def repair_aggregator_pollution():
+    conn = get_db_conn()
+    rows = conn.execute("SELECT domain, business_name, location FROM businesses").fetchall()
+    bad_domains = [d for d, _, _ in rows if d and is_aggregator_host(d)]
+    if not bad_domains:
+        conn.close()
+        return 0
+    repaired = 0
+    for old_dom in bad_domains:
+        conn.execute("DELETE FROM people WHERE biz_key = ?", (old_dom,))
+        row = conn.execute("SELECT business_name, location FROM businesses WHERE domain = ?", (old_dom,)).fetchone()
+        if row:
+            nk = re.sub(r"[^a-z0-9]", "", str(row[0] or "").lower())
+            new_key = f"local_{nk}_{str(row[1] or '')[:35]}"
+            conn.execute(
+                "UPDATE OR IGNORE businesses SET domain = ?, website = '', site_status = 'No Website', "
+                "linkedin = '', facebook = '', instagram = '', other_socials = '', "
+                "email = '', email_check = '', last_verified = '', verified = 'Phone Only' WHERE domain = ?",
+                (new_key, old_dom),
+            )
+            conn.execute("DELETE FROM businesses WHERE domain = ?", (old_dom,))
+            repaired += 1
+    conn.commit()
+    conn.close()
+    return repaired
+
+
+def compute_biz_key(r):
+    site = str(r.get("Website", "") or "").strip()
+    if site and is_valid_company_site(site):
+        dom = root_domain(site)
+        if dom:
+            return dom
+    nk = re.sub(r"[^a-z0-9]", "", str(r.get("Business Name", "")).lower())
+    return f"local_{nk}_{str(r.get('Location', ''))[:35]}"
+
+
+def save_businesses_to_vault(records, state_code="", industry_tag=""):
+    if not records:
+        return 0
+    now = datetime.utcnow().isoformat()
+    today = now[:10]
+    tag = industry_tag.lower().strip()
+    rows = []
+    for r in records:
+        score = r.get("Confidence Score")
+        lat = r.get("Site Latency (ms)")
+        raw_site = str(r.get("Website", "") or "").strip()
+        clean_ws = raw_site if (raw_site and is_valid_company_site(raw_site)) else ""
+        rows.append((
+            compute_biz_key(r),
+            r.get("Business Name", ""),
+            clean_ws,
+            r.get("Email", ""),
+            r.get("Phone", ""),
+            r.get("Alt Phone", ""),
+            r.get("Phone Sources", ""),
+            r.get("LinkedIn", ""),
+            r.get("Facebook", ""),
+            r.get("Instagram", ""),
+            r.get("Other Socials", ""),
+            r.get("Verified", ""),
+            r.get("Location", ""),
+            r.get("_state") or state_code,
+            tag,
+            now,
+            today,
+            r.get("Last Verified", ""),
+            r.get("Website Status", ""),
+            int(lat) if str(lat).isdigit() else None,
+            int(score) if str(score).isdigit() else None,
+            r.get("Email Check", ""),
+        ))
+    conn = get_db_conn()
+    conn.executemany(BIZ_UPSERT_SQL, rows)
+    conn.commit()
+    conn.close()
+    return len(rows)
+
+
+def save_people_to_vault(records, state_code=""):
+    now = datetime.utcnow().isoformat()
+    rows = []
+    for r in records:
+        people = r.get("_people") or []
+        if not people:
+            continue
+        key = compute_biz_key(r)
+        st_code = r.get("_state") or state_code
+        raw_site = str(r.get("Website", "") or "").strip()
+        clean_ws = raw_site if (raw_site and is_valid_company_site(raw_site)) else ""
+        for p in people:
+            name = str(p.get("name", "")).strip()
+            nk = re.sub(r"[^a-z]", "", name.lower())
+            if not nk:
+                continue
+            email = str(p.get("email", "")).lower().strip()
+            phone = p.get("phone", "")
+            rows.append((
+                f"{key}|{nk}",
+                key,
+                r.get("Business Name", ""),
+                clean_ws,
+                name,
+                p.get("title", ""),
+                email,
+                "Found on site" if email else "",
+                p.get("linkedin", ""),
+                p.get("facebook", ""),
+
