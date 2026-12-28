@@ -1813,3 +1813,186 @@ def render_streamlit_portal():
         bar.empty()
         cached_vault_filters.clear()
         return done
+    v_total, v_social, v_email, v_live, p_total, p_soc = get_vault_metrics()
+    st.title("🔎 US Business, Live Website Health & Social Intelligence Portal")
+    st.caption(
+        "All 50 U.S. States & 650+ Cities • Overture + OpenStreetMap + Web + NPI • "
+        "Real-Time Website Status Auditor • Company & Personal Social Profiles"
+    )
+
+    m1, m2, m3, m4, m5, m6 = st.columns(6)
+    m1.metric("Saved Businesses", f"{v_total:,}")
+    m2.metric("Live Good Websites", f"{v_live:,}")
+    m3.metric("With Company Socials", f"{v_social:,}")
+    m4.metric("With Verified Emails", f"{v_email:,}")
+    m5.metric("Owners / Decision-Makers", f"{p_total:,}")
+    m6.metric("People With Socials", f"{p_soc:,}")
+
+    st.divider()
+
+    with st.expander("📂 Browse Master Vault (All Saved Businesses & Personal Profiles)"):
+        states, verified_list, site_statuses, tags, p_states = cached_vault_filters()
+        tab_biz, tab_ppl, tab_clean = st.tabs((
+            "Businesses & Website Health",
+            "Owners / Decision-Makers & Personal Socials",
+            "Vault Maintenance",
+        ))
+
+        with tab_biz:
+            f1, f2, f3, f4 = st.columns(4)
+            v_state = f1.selectbox("State", list(("All",)) + states, key="vb_state")
+            v_ind = f2.selectbox("Industry", list(("All",)) + tags, key="vb_ind")
+            v_ver = f3.selectbox("Verification", list(("All",)) + verified_list, key="vb_ver")
+            v_site = f4.selectbox("Website Status", list(("All",)) + site_statuses, key="vb_site")
+
+            g1, g2, g3, g4 = st.columns((3, 1, 1, 1))
+            v_text = g1.text_input("Search business name, website or city", key="vb_text")
+            v_need_email = g2.checkbox("Has Email", key="vb_email")
+            v_need_soc = g3.checkbox("Has Socials", key="vb_soc")
+            v_limit = g4.selectbox("Max Rows", (1000, 5000, 20000, 50000), key="vb_limit")
+
+            clauses, params = list(), list()
+            if v_state != "All":
+                clauses.append("state_code = ?")
+                params.append(v_state)
+            if v_ind != "All":
+                clauses.append("LOWER(industry_tag) LIKE ?")
+                params.append(f"%{v_ind.lower()}%")
+            if v_ver != "All":
+                clauses.append("verified = ?")
+                params.append(v_ver)
+            if v_site != "All":
+                clauses.append("site_status = ?")
+                params.append(v_site)
+            if v_text.strip():
+                lk = f"%{v_text.strip().lower()}%"
+                clauses.append("(LOWER(business_name) LIKE ? OR LOWER(website) LIKE ? OR LOWER(location) LIKE ?)")
+                params.extend((lk, lk, lk))
+            if v_need_email:
+                clauses.append("email != ''")
+            if v_need_soc:
+                clauses.append("(linkedin != '' OR facebook != '' OR instagram != '' OR other_socials != '')")
+
+            where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            conn = get_db_conn()
+            tot_match = conn.execute(f"SELECT COUNT(*) FROM businesses {where_sql}", params).fetchone()[0]
+            df_vault = pd.read_sql_query(
+                f"SELECT business_name AS 'Business Name', website AS 'Website', "
+                f"site_status AS 'Website Status', site_latency_ms AS 'Latency (ms)', "
+                f"phone AS 'Company Phone', alt_phone AS 'Alt Phone', "
+                f"phone_sources AS 'Phone Sources', email AS 'Email', "
+                f"email_check AS 'Email Check', linkedin AS 'LinkedIn', "
+                f"facebook AS 'Facebook', instagram AS 'Instagram', "
+                f"other_socials AS 'Other Socials', verified AS 'Verified', "
+                f"accuracy AS 'Confidence Score', last_verified AS 'Last Verified', "
+                f"location AS 'Location', state_code AS 'State', industry_tag AS 'Industry' "
+                f"FROM businesses {where_sql} "
+                f"ORDER BY COALESCE(accuracy, 0) DESC, COALESCE(last_verified, '') DESC "
+                f"LIMIT {int(v_limit)}",
+                conn,
+                params=params,
+            )
+            conn.close()
+            st.write(f"**{tot_match:,}** matching businesses in Master Vault (showing {len(df_vault):,})")
+            st.dataframe(df_vault, use_container_width=True, hide_index=True)
+            st.download_button(
+                f"⬇️ Download {len(df_vault):,} Vault Businesses (CSV)",
+                df_vault.to_csv(index=False).encode("utf-8"),
+                "master_vault_businesses.csv",
+                "text/csv",
+                key="vb_dl",
+            )
+
+        with tab_ppl:
+            p1, p2, p3, p4, p5 = st.columns((1.2, 2.8, 1, 1, 1))
+            vp_state = p1.selectbox("State", list(("All",)) + p_states, key="vp_state")
+            vp_text = p2.text_input("Search person, title or business", key="vp_text")
+            vp_email = p3.checkbox("Has Email", key="vp_email")
+            vp_li = p4.checkbox("Has LinkedIn", key="vp_li")
+            vp_soc = p5.checkbox("Has IG/FB/Threads", key="vp_soc")
+
+            q1, q2, _ = st.columns((1.5, 1.5, 2))
+            batch_n = q1.selectbox("Batch size for personal social lookup", (20, 50, 100, 250), index=1, key="vp_bn")
+            if q2.button("🔍 Find Personal Socials (LI + IG + FB + Threads)", key="vp_find"):
+                conn = get_db_conn()
+                st_filter = "AND state_code = ?" if vp_state != "All" else ""
+                st_params = (vp_state, int(batch_n)) if vp_state != "All" else (int(batch_n),)
+                missing_rows = conn.execute(
+                    f"SELECT pkey, person_name, business_name, location, linkedin, instagram, facebook, threads "
+                    f"FROM people WHERE (linkedin = '' OR instagram = '' OR facebook = '') {st_filter} "
+                    f"ORDER BY confidence DESC LIMIT ?",
+                    st_params,
+                ).fetchall()
+                conn.close()
+                if not missing_rows:
+                    st.info("No officials waiting for personal social enrichment.")
+                else:
+                    pbar = st.progress(0, text="Searching personal LinkedIn, Instagram, Facebook & Threads...")
+                    now_iso = datetime.utcnow().isoformat()
+                    hits = 0
+
+                    def _enrich_one_person(row_tuple):
+                        pkey, pname, bname, loc, li, ig, fb, th = row_tuple
+                        res_s = resolve_person_socials_via_search(pname, bname, loc)
+                        return (
+                            pkey,
+                            li or res_s.get("linkedin", ""),
+                            ig or res_s.get("instagram", ""),
+                            fb or res_s.get("facebook", ""),
+                            th or res_s.get("threads", ""),
+                        )
+
+                    updates = list()
+                    with ThreadPoolExecutor(max_workers=12) as pool:
+                        futs = [pool.submit(_enrich_one_person, r) for r in missing_rows]
+                        for idx, f in enumerate(as_completed(futs), 1):
+                            pk, n_li, n_ig, n_fb, n_th = f.result()
+                            if n_li or n_ig or n_fb or n_th:
+                                hits += 1
+                            updates.append((n_li, n_ig, n_fb, n_th, now_iso, pk))
+                            pbar.progress(idx / len(missing_rows), text=f"Checked {idx}/{len(missing_rows)} people...")
+                    pbar.empty()
+                    conn = get_db_conn()
+                    conn.executemany(
+                        "UPDATE people SET linkedin = ?, instagram = ?, facebook = ?, threads = ?, "
+                        "li_checked = 1, updated_at = ? WHERE pkey = ?",
+                        updates,
+                    )
+                    conn.commit()
+                    conn.close()
+                    st.success(f"Enriched {len(updates)} decision-makers ({hits} matched with personal social profiles).")
+
+            p_clauses, p_params = list(), list()
+            if vp_state != "All":
+                p_clauses.append("state_code = ?")
+                p_params.append(vp_state)
+            if vp_text.strip():
+                lk = f"%{vp_text.strip().lower()}%"
+                p_clauses.append("(LOWER(person_name) LIKE ? OR LOWER(title) LIKE ? OR LOWER(business_name) LIKE ?)")
+                p_params.extend((lk, lk, lk))
+            if vp_email:
+                p_clauses.append("email != ''")
+            if vp_li:
+                p_clauses.append("linkedin != ''")
+            if vp_soc:
+                p_clauses.append("(instagram != '' OR facebook != '' OR threads != '')")
+
+            p_where = f"WHERE {' AND '.join(p_clauses)}" if p_clauses else ""
+            conn = get_db_conn()
+            p_tot = conn.execute(f"SELECT COUNT(*) FROM people {p_where}", p_params).fetchone()[0]
+            df_ppl = pd.read_sql_query(
+                f"SELECT person_name AS 'Person', title AS 'Title', business_name AS 'Business', "
+                f"website AS 'Website', email AS 'Personal/Work Email', phone AS 'Direct Phone', "
+                f"linkedin AS 'Personal LinkedIn', instagram AS 'Personal Instagram', "
+                f"facebook AS 'Personal Facebook', threads AS 'Personal Threads', "
+                f"confidence AS 'Confidence', source AS 'Source', "
+                f"state_code AS 'State', location AS 'Location' "
+                f"FROM people {p_where} ORDER BY confidence DESC, updated_at DESC LIMIT 10000",
+                conn,
+                params=p_params,
+            )
+            conn.close()
+            st.write(f"**{p_tot:,}** owners / decision-makers in Master Vault (showing {len(df_ppl):,})")
+            st.dataframe(df_ppl, use_container_width=True, hide_index=True)
+            st.download_button(
+                f"⬇️ Download {len(df_ppl):,} People & Personal Socials (CSV)",
