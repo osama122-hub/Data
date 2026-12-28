@@ -1150,6 +1150,19 @@ def get_db_conn():
             biz_key TEXT,
             business_name TEXT,
             website TEXT,
+            person_name TEXT,
+            title TEXT,
+            email TEXT,
+            email_status TEXT,
+            linkedin TEXT,
+            phone TEXT,
+            source TEXT,
+            source_url TEXT,
+            confidence INTEGER,
+            state_code TEXT,
+            location TEXT,
+            updated_at TEXT
+        )
     """)
     _ensure_columns(conn, "businesses", [
         ("alt_phone", "TEXT"), ("phone_sources", "TEXT"), ("first_seen", "TEXT"),
@@ -1169,10 +1182,6 @@ def get_db_conn():
 
 
 def repair_aggregator_pollution():
-    """
-    Cleans legacy rows in SQLite where directory/aggregator URLs (e.g. linktr.ee, zoom.us,
-    hub.biz, vagaro.com, groupon.com) were stored as primary business domains.
-    """
     conn = get_db_conn()
     rows = conn.execute("SELECT domain, business_name, location FROM businesses").fetchall()
     bad_domains = [d for d, _, _ in rows if d and is_aggregator_host(d)]
@@ -1268,3 +1277,7 @@ def save_people_to_vault(records, state_code=""):
         raw_site = str(r.get("Website", "") or "").strip()
         clean_ws = raw_site if (raw_site and is_valid_company_site(raw_site)) else ""
         for p in people:
+            name = str(p.get("name", "")).strip()
+            nk = re.sub(r"[^a-z]", "", name.lower())
+            if not nk:
+                continue
