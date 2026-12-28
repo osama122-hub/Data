@@ -1677,7 +1677,7 @@ def run_cli_harvest(batches=1, refresh_minutes=15):
         no_sites = [c for c in cands if not c.get("Website")]
         for ns in no_sites:
             prep_unscanned(ns)
-        enriched = enrich_batch(with_sites, workers=40, deep_social_search=True) if with_sites else []
+        enriched = enrich_batch(with_sites, workers=40, deep_social_search=True) if with_sites else list()
         records = enriched + no_sites
         saved = save_businesses_to_vault(records, state_code=state_code, industry_tag=industry)
         people = save_people_to_vault(records, state_code=state_code)
@@ -1701,7 +1701,7 @@ def run_cli_harvest(batches=1, refresh_minutes=15):
 # 12. STREAMLIT PORTAL UI (MASTER VAULT + LIVE DISCOVERY + REAL-TIME AUDITOR)
 # ==============================================================================
 
-DISPLAY_COLS = [
+DISPLAY_COLS = (
     "Business Name", "Website", "Website Status", "Site Latency (ms)",
     "Phone", "Alt Phone", "Phone Sources", "Email", "Email Check",
     "LinkedIn", "Facebook", "Instagram", "Other Socials",
@@ -1709,16 +1709,16 @@ DISPLAY_COLS = [
     "Key Contact", "Key Contact Email", "Official Phone", "Official Phone Source",
     "Key Contact LinkedIn", "Key Contact Facebook", "Key Contact Instagram", "Key Contact Threads",
     "Location",
-]
-CONTACT_DETAIL_KEYS = [
+)
+CONTACT_DETAIL_KEYS = (
     "Key Contact Email", "Key Contact LinkedIn", "Key Contact Facebook",
     "Key Contact Instagram", "Key Contact Threads", "Official Phone", "Official Phone Source",
-]
+)
 COLUMN_RENAME_MAP = {"Phone": "Company Phone", "Alt Phone": "Alt Company Phone"}
 
 
 def build_display_dataframe(records):
-    df = pd.DataFrame(records).reindex(columns=DISPLAY_COLS)
+    df = pd.DataFrame(records).reindex(columns=list(DISPLAY_COLS))
     score = pd.to_numeric(df["Confidence Score"], errors="coerce")
     lat = pd.to_numeric(df["Site Latency (ms)"], errors="coerce")
     df = df.fillna("")
@@ -1738,16 +1738,18 @@ def attach_key_contacts(records):
     contacts = fetch_key_contacts_map([compute_biz_key(r) for r in records])
     for r in records:
         c = contacts.get(compute_biz_key(r))
-        r["Key Contact"] = f"{c} — {c}" if c else ""
         if c:
-            r["Key Contact Email"] = c
-            r["Key Contact LinkedIn"] = c
-            r["Key Contact Facebook"] = c
-            r["Key Contact Instagram"] = c
-            r["Key Contact Threads"] = c
-            r["Official Phone"] = c
-            r["Official Phone Source"] = c
+            p_name, p_title, p_em, p_li, p_fb, p_ig, p_th, p_ph, p_psrc = c
+            r["Key Contact"] = f"{p_name} — {p_title}"
+            r["Key Contact Email"] = p_em
+            r["Key Contact LinkedIn"] = p_li
+            r["Key Contact Facebook"] = p_fb
+            r["Key Contact Instagram"] = p_ig
+            r["Key Contact Threads"] = p_th
+            r["Official Phone"] = p_ph
+            r["Official Phone Source"] = p_psrc
         else:
+            r["Key Contact"] = ""
             for k in CONTACT_DETAIL_KEYS:
                 r[k] = ""
 
@@ -1770,11 +1772,11 @@ def render_streamlit_portal():
     @st.cache_data(ttl=180)
     def cached_vault_filters():
         conn = get_db_conn()
-        states = [r for r in conn.execute("SELECT DISTINCT state_code FROM businesses WHERE state_code != '' ORDER BY 1")]
-        verified = [r for r in conn.execute("SELECT DISTINCT verified FROM businesses WHERE verified != '' ORDER BY 1")]
-        site_stats = [r for r in conn.execute("SELECT DISTINCT site_status FROM businesses WHERE site_status != '' ORDER BY 1")]
-        raw_tags = [r for r in conn.execute("SELECT DISTINCT industry_tag FROM businesses WHERE industry_tag != ''")]
-        p_states = [r for r in conn.execute("SELECT DISTINCT state_code FROM people WHERE state_code != '' ORDER BY 1")]
+        states = [r[0] for r in conn.execute("SELECT DISTINCT state_code FROM businesses WHERE state_code != '' ORDER BY 1")]
+        verified = [r[0] for r in conn.execute("SELECT DISTINCT verified FROM businesses WHERE verified != '' ORDER BY 1")]
+        site_stats = [r[0] for r in conn.execute("SELECT DISTINCT site_status FROM businesses WHERE site_status != '' ORDER BY 1")]
+        raw_tags = [r[0] for r in conn.execute("SELECT DISTINCT industry_tag FROM businesses WHERE industry_tag != ''")]
+        p_states = [r[0] for r in conn.execute("SELECT DISTINCT state_code FROM people WHERE state_code != '' ORDER BY 1")]
         conn.close()
         tags = sorted({t.strip() for row in raw_tags for t in row.split(",") if t.strip()})
         return states, verified, site_stats, tags, p_states
@@ -1811,66 +1813,3 @@ def render_streamlit_portal():
         bar.empty()
         cached_vault_filters.clear()
         return done
-
-    v_total, v_social, v_email, v_live, p_total, p_soc = get_vault_metrics()
-    st.title("🔎 US Business, Live Website Health & Social Intelligence Portal")
-    st.caption(
-        "All 50 U.S. States & 650+ Cities • Overture + OpenStreetMap + Web + NPI • "
-        "Real-Time Website Status Auditor • Company & Personal Social Profiles"
-    )
-
-    m1, m2, m3, m4, m5, m6 = st.columns(6)
-    m1.metric("Saved Businesses", f"{v_total:,}")
-    m2.metric("Live Good Websites", f"{v_live:,}")
-    m3.metric("With Company Socials", f"{v_social:,}")
-    m4.metric("With Verified Emails", f"{v_email:,}")
-    m5.metric("Owners / Decision-Makers", f"{p_total:,}")
-    m6.metric("People With Socials", f"{p_soc:,}")
-
-    st.divider()
-
-    with st.expander("📂 Browse Master Vault (All Saved Businesses & Personal Profiles)"):
-        states, verified_list, site_statuses, tags, p_states = cached_vault_filters()
-        tab_biz, tab_ppl, tab_clean = st.tabs([
-            "Businesses & Website Health",
-            "Owners / Decision-Makers & Personal Socials",
-            "Vault Maintenance",
-        ])
-
-        with tab_biz:
-            f1, f2, f3, f4 = st.columns(4)
-            v_state = f1.selectbox("State", ["All"] + states, key="vb_state")
-            v_ind = f2.selectbox("Industry", ["All"] + tags, key="vb_ind")
-            v_ver = f3.selectbox("Verification", ["All"] + verified_list, key="vb_ver")
-            v_site = f4.selectbox("Website Status", ["All"] + site_statuses, key="vb_site")
-
-            g1, g2, g3, g4 = st.columns([3, 1, 1, 1])
-            v_text = g1.text_input("Search business name, website or city", key="vb_text")
-            v_need_email = g2.checkbox("Has Email", key="vb_email")
-            v_need_soc = g3.checkbox("Has Socials", key="vb_soc")
-            v_limit = g4.selectbox("Max Rows", [1000, 5000, 20000, 50000], key="vb_limit")
-
-            clauses, params = [], []
-            if v_state != "All":
-                clauses.append("state_code = ?")
-                params.append(v_state)
-            if v_ind != "All":
-                clauses.append("LOWER(industry_tag) LIKE ?")
-                params.append(f"%{v_ind.lower()}%")
-            if v_ver != "All":
-                clauses.append("verified = ?")
-                params.append(v_ver)
-            if v_site != "All":
-                clauses.append("site_status = ?")
-                params.append(v_site)
-            if v_text.strip():
-                lk = f"%{v_text.strip().lower()}%"
-                clauses.append("(LOWER(business_name) LIKE ? OR LOWER(website) LIKE ? OR LOWER(location) LIKE ?)")
-                params.extend([lk, lk, lk])
-            if v_need_email:
-                clauses.append("email != ''")
-            if v_need_soc:
-                clauses.append("(linkedin != '' OR facebook != '' OR instagram != '' OR other_socials != '')")
-
-            where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-            conn = get_db_conn()
