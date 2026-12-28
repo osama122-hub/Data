@@ -1779,18 +1779,15 @@ def run_full_discovery(industry, location, deep_places=True, max_grid_cities=16)
 
 def safe_enrich_business(biz, deep_social_search=True):
     try:
-        return enrich_single_business(if deep_social_search and not (social_cands["li"] and social_cands["fb"] and social_cands["ig"]):
-    resolve_company_socials_via_search(name, location, dom, social_cands)
-)
-    except Exception:
+        return enrich_single_business(biz, deep_social_search=deep_social_search)
+    except Exception as exc:
         for k in ("Email", "LinkedIn", "Facebook", "Instagram", "Other Socials"):
             biz.setdefault(k, "")
-        biz.setdefault("Website Status", "Unreachable" if biz.get("Website") else "No Website")
+        biz["Website Status"] = f"Audit Error ({type(exc).__name__})" if biz.get("Website") else "No Website"
         biz["Verified"] = "Contact Only"
         biz["Last Verified"] = datetime.utcnow().strftime("%Y-%m-%d")
         biz["Confidence Score"] = score_business(biz)
         return biz
-
 
 def enrich_batch(candidates, progress_cb=None, workers=48, deep_social_search=True):
     out, total = list(), len(candidates)
