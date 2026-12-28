@@ -211,7 +211,167 @@ GENERIC_BUSINESS_WORDS = {
 BLOCK_HTTP_CODES = {401, 403, 405, 406, 429, 503}
 
 # ==============================================================================
-# 2. COMPLETE 50-STATE GEOGRAPHY & BOUNDING BOXES
+# 3. EXPANDED INDUSTRY TAXONOMY, OVERTURE STEMS & OSM TAGS
+# ==============================================================================
+
+INDUSTRY_TAXONOMY = {
+    "it & technology": (
+        "IT services", "managed IT provider", "software development company",
+        "cybersecurity firm", "cloud consulting", "IT support", "SaaS company",
+        "web development agency", "network solutions", "data analytics firm",
+    ),
+    "healthcare & medical": (
+        "medical clinic", "healthcare provider", "urgent care", "hospital",
+        "outpatient center", "primary care physician", "specialty clinic",
+        "diagnostic center", "physical therapy", "rehabilitation center",
+    ),
+    "home care & senior care": (
+        "home care agency", "home health care", "in-home senior care",
+        "caregiver services", "assisted living facility", "hospice care",
+        "skilled nursing facility", "elder care services", "memory care",
+    ),
+    "dental & orthodontics": (
+        "dental clinic", "dentist", "family dentistry", "cosmetic dentist",
+        "orthodontist", "pediatric dentist", "oral surgery", "endodontist",
+    ),
+    "restaurants & food": (
+        "restaurant", "cafe", "bistro", "pizzeria", "steakhouse",
+        "catering company", "bakery", "fast casual restaurant", "seafood restaurant",
+    ),
+    "plumbing": (
+        "plumber", "plumbing company", "plumbing contractor", "drain cleaning",
+        "water heater repair", "emergency plumber", "commercial plumbing",
+    ),
+    "hvac": (
+        "HVAC contractor", "air conditioning repair", "heating and cooling",
+        "furnace repair", "commercial HVAC", "duct cleaning", "AC installation",
+    ),
+    "cleaning & janitorial": (
+        "cleaning company", "commercial cleaning", "janitorial services",
+        "house cleaning", "maid service", "carpet cleaning", "office cleaning",
+    ),
+    "construction & contractors": (
+        "general contractor", "construction company", "home builder",
+        "remodeling contractor", "roofing contractor", "electrical contractor",
+        "commercial construction", "painting contractor", "landscaping company",
+    ),
+    "agencies & marketing": (
+        "digital marketing agency", "SEO agency", "advertising agency",
+        "staffing agency", "recruiting agency", "PR agency", "branding agency",
+        "social media marketing", "insurance agency", "creative agency",
+    ),
+    "legal & law": (
+        "law firm", "attorney", "personal injury lawyer", "business attorney",
+        "family law attorney", "immigration lawyer", "estate planning attorney",
+    ),
+    "finance & accounting": (
+        "accounting firm", "CPA firm", "tax preparation", "bookkeeping service",
+        "wealth management", "financial advisor", "mortgage broker",
+    ),
+    "real estate & property": (
+        "real estate agency", "realtor", "property management company",
+        "commercial real estate", "real estate brokerage", "home inspection",
+    ),
+    "automotive": (
+        "auto repair shop", "car dealership", "auto body shop",
+        "tire shop", "mechanic", "auto detailing", "collision center",
+    ),
+    "retail & ecommerce": (
+        "retail store", "ecommerce brand", "boutique", "furniture store",
+        "electronics store", "hardware store", "wholesale distributor",
+    ),
+    "logistics & transportation": (
+        "trucking company", "freight broker", "logistics company",
+        "moving company", "warehousing", "courier service", "supply chain",
+    ),
+    "beauty & wellness": (
+        "hair salon", "med spa", "day spa", "fitness gym",
+        "chiropractor", "yoga studio", "barbershop", "wellness center",
+    ),
+    "hospitality & hotels": (
+        "hotel", "boutique hotel", "resort", "motel", "bed and breakfast",
+        "event venue", "banquet hall", "vacation rental management",
+    ),
+    "education & training": (
+        "private school", "preschool", "daycare center", "tutoring center",
+        "trade school", "driving school", "music school", "martial arts studio",
+    ),
+    "manufacturing & industrial": (
+        "manufacturing company", "machine shop", "metal fabrication",
+        "packaging manufacturer", "industrial equipment supplier", "printing company",
+    ),
+}
+
+INDUSTRY_STEMS = {
+    "it & technology": ("software", "it_service", "computer", "cybersecurity", "web_design", "web_development", "internet_service", "telecommunication", "managed_it"),
+    "healthcare & medical": ("clinic", "medical", "urgent_care", "hospital", "physician", "doctor", "diagnostic", "physical_therapy", "rehabilitation"),
+    "home care & senior care": ("home_health", "home_care", "senior", "assisted_living", "nursing_home", "hospice", "caregiver", "elder", "memory_care"),
+    "dental & orthodontics": ("dent", "orthodont", "oral_surg", "endodont"),
+    "restaurants & food": ("restaurant", "cafe", "bistro", "pizza", "steakhouse", "catering", "bakery", "diner", "grill"),
+    "plumbing": ("plumb", "drain", "water_heater"),
+    "hvac": ("hvac", "heating", "air_conditioning", "furnace"),
+    "cleaning & janitorial": ("cleaning", "janitor", "maid", "carpet_clean"),
+    "construction & contractors": ("contractor", "construction", "builder", "remodel", "roofing", "electrician", "electrical", "painting", "landscap"),
+    "agencies & marketing": ("marketing", "advertising", "seo", "staffing", "recruit", "public_relation", "branding", "insurance_agency", "creative_agency"),
+    "legal & law": ("lawyer", "attorney", "law_firm", "legal", "notary"),
+    "finance & accounting": ("account", "cpa", "tax", "bookkeep", "financial", "wealth", "mortgage"),
+    "real estate & property": ("real_estate", "realtor", "property_management", "home_inspect"),
+    "automotive": ("auto_repair", "car_dealer", "auto_body", "tire", "mechanic", "auto_detail", "automotive", "collision"),
+    "retail & ecommerce": ("retail", "store", "boutique", "furniture", "electronics", "hardware", "wholesale"),
+    "logistics & transportation": ("trucking", "freight", "logistics", "moving", "warehous", "courier", "shipping"),
+    "beauty & wellness": ("salon", "spa", "gym", "fitness", "chiropract", "yoga", "barber", "beauty", "wellness"),
+    "hospitality & hotels": ("hotel", "motel", "resort", "inn", "bed_and_breakfast", "event_venue"),
+    "education & training": ("school", "preschool", "daycare", "child_care", "tutor", "academy", "training"),
+    "manufacturing & industrial": ("manufactur", "machine_shop", "fabricat", "industrial", "print_shop", "printing"),
+}
+
+OSM_TAG_FILTERS = {
+    "it & technology": ('["office"="it"]', '["office"="telecommunication"]', '["shop"="computer"]'),
+    "healthcare & medical": ('["amenity"="clinic"]', '["amenity"="doctors"]', '["amenity"="hospital"]', '["healthcare"]'),
+    "home care & senior care": ('["amenity"="social_facility"]', '["amenity"="nursing_home"]', '["social_facility"="assisted_living"]'),
+    "dental & orthodontics": ('["amenity"="dentist"]', '["healthcare"="dentist"]'),
+    "restaurants & food": ('["amenity"="restaurant"]', '["amenity"="cafe"]', '["amenity"="fast_food"]', '["shop"="bakery"]'),
+    "plumbing": ('["craft"="plumber"]',),
+    "hvac": ('["craft"="hvac"]',),
+    "cleaning & janitorial": ('["craft"="cleaning"]', '["shop"="laundry"]'),
+    "construction & contractors": ('["craft"="builder"]', '["craft"="roofer"]', '["craft"="electrician"]', '["craft"="painter"]', '["office"="construction_company"]'),
+    "agencies & marketing": ('["office"="advertising_agency"]', '["office"="insurance"]', '["office"="employment_agency"]', '["office"="marketing"]'),
+    "legal & law": ('["office"="lawyer"]', '["office"="notary"]'),
+    "finance & accounting": ('["office"="accountant"]', '["office"="financial"]', '["office"="tax_advisor"]'),
+    "real estate & property": ('["office"="estate_agent"]', '["office"="property_management"]'),
+    "automotive": ('["shop"="car_repair"]', '["shop"="car"]', '["shop"="tyres"]'),
+    "retail & ecommerce": ('["shop"="clothes"]', '["shop"="furniture"]', '["shop"="electronics"]', '["shop"="hardware"]', '["shop"="boutique"]'),
+    "logistics & transportation": ('["office"="logistics"]', '["office"="moving_company"]', '["office"="courier"]'),
+    "beauty & wellness": ('["shop"="hairdresser"]', '["shop"="beauty"]', '["leisure"="fitness_centre"]', '["healthcare"="chiropractor"]'),
+    "hospitality & hotels": ('["tourism"="hotel"]', '["tourism"="motel"]', '["tourism"="guest_house"]'),
+    "education & training": ('["amenity"="school"]', '["amenity"="kindergarten"]', '["amenity"="childcare"]', '["amenity"="driving_school"]'),
+    "manufacturing & industrial": ('["man_made"="works"]', '["craft"="metal_construction"]', '["shop"="copyshop"]'),
+}
+
+HEALTH_KEYWORDS = {
+    "health", "healthcare", "medical", "clinic", "dental", "dentist", "hospital",
+    "nursing", "home care", "home health", "therapy", "chiropractic", "pharmacy",
+    "doctor", "physician", "rehab", "orthodontic", "hospice", "assisted",
+}
+
+NPI_TAXONOMY_MAP = (
+    (("dent", "orthodont"), ("Dentist",)),
+    (("home", "senior", "hospice", "elder", "assisted", "nursing", "caregiver"), ("Home Health", "Assisted Living Facility", "Hospice Care, Community Based")),
+    (("chiropract",), ("Chiropractor",)),
+    (("therapy", "rehab", "physical"), ("Physical Therapist", "Clinic/Center")),
+)
+
+def resolve_industry_categories(user_input):
+    raw = user_input.strip()
+    low = raw.lower()
+    if low in INDUSTRY_TAXONOMY:
+        return list(INDUSTRY_TAXONOMY[low])
+    for cat_name, sub_list in INDUSTRY_TAXONOMY.items():
+        if low in cat_name or any(low in s.lower() for s in sub_list):
+            return list(dict.fromkeys([raw] + list(sub_list)))
+    words = [w for w in low.split() if w not in {"company", "companies", "service", "services", "business", "businesses"}]
+    core = " ".join(words) if words else raw
+
 # ==============================================================================
 # 4. VALIDATION ENGINE: URL NORMALIZATION, PHONES, MX EMAILS, PARKED & SCORING
 # ==============================================================================
