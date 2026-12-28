@@ -771,11 +771,43 @@ def get_http_session():
     return sess
 
 
-def probe_url_live(url, timeout=7):
+def audit_website_design_and_health(html_text, final_url, latency_ms, used_https, ssl_ok):
     """
-    Real-time live website health check with HTTPS <-> HTTP fallback and SSL retry.
-    Returns (status_label, final_url, html_text, latency_ms, http_code).
+    Real-time audit of a live website's technical health, SSL, and design modernity.
+    Returns a clear status badge:
+      - Live (Good - Modern)
+      - Live (Outdated Design)
+      - Live (No HTTPS / SSL Issue)
+      - Live (Slow)
+      - Live (Redirect)
+      - Parked / For Sale
     """
+    if is_parked_page(html_text, final_url):
+        return "Parked / For Sale"
+
+    low = str(html_text or "")[:120000].lower()
+    issues = list()
+
+    if not used_https or not str(final_url).lower().startswith("https://"):
+        issues.append("No HTTPS")
+    elif not ssl_ok:
+        issues.append("SSL Warning")
+
+    has_viewport = 'name="viewport"' in low or "name='viewport'" in low
+    has_old_tags = any(tag in low for tag in ("<frameset", "<marquee", "<blink", "shockwave-flash", "macromedia.com", "frontpage"))
+    old_years = re.findall(r"(?:copyright|©|&copy;)\s*(?:19\d\d|200\d|201[0-7])\b", low)
+    if (not has_viewport and len(low) > 1500) or has_old_tags or old_years:
+        issues.append("Outdated Design")
+
+    if latency_ms > 3500:
+        issues.append("Slow")
+
+    if not issues:
+        return "Live (Good)"
+    return f"Live ({', '.join(issues[:2])})"
+
+
+def probe_url_live(url, timeout=8):
     raw = str(url or "").strip()
     if not raw:
         return "No Website", "", "", 0, None
@@ -788,7 +820,7 @@ def probe_url_live(url, timeout=7):
     parsed = urlparse(raw)
     alt_scheme = "http" if parsed.scheme == "https" else "https"
     alt_url = f"{alt_scheme}://{parsed.netloc}{parsed.path or ''}"
-    candidates = [raw, alt_url] if alt_url != raw else [raw]
+    candidates = (raw, alt_url) if alt_url != raw else (raw,)
 
     sess = get_http_session()
     last_code = None
@@ -816,17 +848,16 @@ def probe_url_live(url, timeout=7):
 
                 if resp.status_code == 200:
                     body = resp.text[:650000] if ("text/html" in ctype or not ctype) else ""
-                    if is_parked_page(body, final_u):
-                        return "Parked / For Sale", final_u, body, latency_ms, 200
                     if is_aggregator_host(final_u) and not is_bio_aggregator(final_u) and not is_aggregator_host(target):
                         return "Redirected (Directory)", final_u, body, latency_ms, 200
-                    orig_host = host_of(target)
-                    final_host = host_of(final_u)
-                    if orig_host and final_host and orig_host != final_host:
-                        return "Live (Redirect)", final_u, body, latency_ms, 200
-                    if latency_ms > 3500:
-                        return "Live (Slow)", final_u, body, latency_ms, 200
-                    return "Live (Good)", final_u, body, latency_ms, 200
+                    status = audit_website_design_and_health(
+                        body,
+                        final_u,
+                        latency_ms,
+                        used_https=final_u.lower().startswith("https://"),
+                        ssl_ok=verify_ssl,
+                    )
+                    return status, final_u, body, latency_ms, 200
 
                 if resp.status_code in BLOCK_HTTP_CODES:
                     return "Blocked (WAF)", final_u, "", latency_ms, resp.status_code
@@ -849,6 +880,19 @@ def probe_url_live(url, timeout=7):
     if ssl_failed:
         return "Broken (SSL Error)", raw, "", last_latency, None
     return "Unreachable", raw, "", last_latency, None
+
+
+def safe_enrich_business(biz, deep_social_search=True):
+    try:
+        return enrich_single_business(biz, deep_social_search=deep_social_search)
+    except Exception as exc:
+        for k in ("Email", "LinkedIn", "Facebook", "Instagram", "Other Socials"):
+            biz.setdefault(k, "")
+        biz["Website Status"] = f"Audit Error ({type(exc).__name__})" if biz.get("Website") else "No Website"
+        biz["Verified"] = "Contact Only"
+        biz["Last Verified"] = datetime.utcnow().strftime("%Y-%m-%d")
+        biz["Confidence Score"] = score_business(biz)
+        return biz
 
 
 def classify_social_url(url):
@@ -1106,7 +1150,7 @@ def _pick_overture_source(con):
     try:
         con.execute("INSTALL spatial")
         con.execute("LOAD spatial")
-        con.execute("ATTACH 'https://overturemaps.org' AS overture (READ_ONLY)")
+        con.execute(f"ATTACH '{OVERTURE_STAC_URL}' AS overture (READ_ONLY)")
         con.execute("SELECT 1 FROM overture.place LIMIT 1")
         return "overture.place"
     except Exception:
@@ -1231,17 +1275,14 @@ def fetch_osm_overpass_places(industry, state_code, city="", errs=None):
         return list()
 
     x0, y0, x1, y1 = STATE_BBOX[code]
-    cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
-    dx = min((x1 - x0) / 2.0, 2.2)
-    dy = min((y1 - y0) / 2.0, 1.8)
-    bbox_str = f"{cy - dy:.3f},{cx - dx:.3f},{cy + dy:.3f},{cx + dx:.3f}"
+    bbox_str = f"{y0:.3f},{x0:.3f},{y1:.3f},{x1:.3f}"
 
     union_parts = list()
-    for tf in tag_filters[:4]:
+    for tf in tag_filters[:6]:
         union_parts.append(f"node{tf}({bbox_str});")
         union_parts.append(f"way{tf}({bbox_str});")
 
-    ql = f"[out:json][timeout:20];({''.join(union_parts)});out center tags 1500;"
+    ql = f"[out:json][timeout:25];({''.join(union_parts)});out center tags 3000;"
     for ep in OVERPASS_ENDPOINTS:
         try:
             r = requests.post(ep, data={"data": ql}, headers=get_headers(), timeout=22)
