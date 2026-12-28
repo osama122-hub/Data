@@ -863,7 +863,7 @@ def _pick_overture_source(con):
     try:
         con.execute("INSTALL spatial")
         con.execute("LOAD spatial")
-        con.execute("ATTACH 'https://stac.overturemaps.org/latest.ddb' AS overture (READ_ONLY)")
+        con.execute("ATTACH 'https://overturemaps.org' AS overture (READ_ONLY)")
         con.execute("SELECT 1 FROM overture.place LIMIT 1")
         return "overture.place"
     except Exception:
@@ -979,10 +979,6 @@ def fetch_overture_places(industry, state_code, city="", limit=25000):
 
 
 def fetch_osm_overpass_places(industry, state_code, city="", errs=None):
-    """
-    Queries OpenStreetMap Overpass API for additional local businesses & POIs
-    with websites, phone numbers, and social tags.
-    """
     code = (state_code or "").upper()
     if code not in STATE_BBOX:
         return []
@@ -1040,6 +1036,13 @@ def fetch_osm_overpass_places(industry, state_code, city="", errs=None):
                     "Email": str(tags.get("email") or tags.get("contact:email") or "").lower().strip(),
                     "LinkedIn": normalize_social_url(tags.get("contact:linkedin", ""), "li"),
                     "Facebook": normalize_social_url(tags.get("contact:facebook") or tags.get("facebook", ""), "fb"),
+                    "Instagram": normalize_social_url(tags.get("contact:instagram") or tags.get("instagram", ""), "ig"),
+                    "Other Socials": "",
+                    "Location": ", ".join(x for x in addr_parts if x),
+                    "Source": "OpenStreetMap",
+                }
+                out.append(rec)
+            return out
 # ==============================================================================
 # 10. SQLITE MASTER VAULT PERSISTENCE & AGGREGATOR POLLUTION AUTO-REPAIR
 # ==============================================================================
