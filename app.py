@@ -1500,35 +1500,6 @@ def save_people_to_vault(records, state_code=""):
                 email,
                 "Found on site" if email else "",
                 p.get("linkedin", ""),
-
-def save_people_to_vault(records, state_code=""):
-    now = datetime.utcnow().isoformat()
-    rows = list()
-    for r in records:
-        people = r.get("_people") or list()
-        if not people:
-            continue
-        key = compute_biz_key(r)
-        st_code = r.get("_state") or state_code
-        raw_site = str(r.get("Website", "") or "").strip()
-        clean_ws = raw_site if (raw_site and is_valid_company_site(raw_site)) else ""
-        for p in people:
-            name = str(p.get("name", "")).strip()
-            nk = re.sub(r"[^a-z]", "", name.lower())
-            if not nk:
-                continue
-            email = str(p.get("email", "")).lower().strip()
-            phone = p.get("phone", "")
-            rows.append((
-                f"{key}|{nk}",
-                key,
-                r.get("Business Name", ""),
-                clean_ws,
-                name,
-                p.get("title", ""),
-                email,
-                "Found on site" if email else "",
-                p.get("linkedin", ""),
                 p.get("facebook", ""),
                 p.get("instagram", ""),
                 p.get("threads", ""),
@@ -1548,7 +1519,6 @@ def save_people_to_vault(records, state_code=""):
     conn.commit()
     conn.close()
     return len(rows)
-
 
 def vault_lookup_map(keys):
     cols = (
@@ -1996,3 +1966,199 @@ def render_streamlit_portal():
             st.dataframe(df_ppl, use_container_width=True, hide_index=True)
             st.download_button(
                 f"⬇️ Download {len(df_ppl):,} People & Personal Socials (CSV)",
+                df_ppl.to_csv(index=False).encode("utf-8"),
+                "master_vault_people_socials.csv",
+                "text/csv",
+                key="vp_dl",
+            )
+
+        with tab_clean:
+            if st.button("🧹 Run Aggregator Domain Cleanup Now"):
+                cnt = repair_aggregator_pollution()
+                cached_vault_filters.clear()
+                st.success(f"Cleaned {cnt} aggregator/directory rows.")
+
+    preset_cats = list(("Custom Keyword...",)) + [c.title() for c in INDUSTRY_TAXONOMY.keys()]
+    state_presets = list(("Custom City or State...",)) + [s.title() for s in STATE_HUBS.keys()]
+
+    p1, p2 = st.columns(2)
+    with p1:
+        selected_cat = st.selectbox("Quick Select U.S. Industry Category", preset_cats)
+    with p2:
+        selected_state = st.selectbox("Quick Select U.S. State (or enter a city below)", state_presets)
+
+    c1, c2, c3, c4 = st.columns((2.2, 2.0, 1.3, 1.3))
+    with c1:
+        default_ind = "" if selected_cat == "Custom Keyword..." else selected_cat
+        industry = st.text_input("Industry or Specific Keyword", value=default_ind, placeholder="e.g. Home Care, Plumbing, Dental, HVAC")
+    with c2:
+        default_loc = "" if selected_state == "Custom City or State..." else selected_state
+        location = st.text_input("US State or City", value=default_loc, placeholder="e.g. Texas, FL, Austin, TX")
+    with c3:
+        scan_limit = st.selectbox("Businesses audited per batch", (250, 500, 1000, 2500), index=1)
+    with c4:
+        st.write("")
+        st.write("")
+        run_btn = st.button("Search & Audit Live", type="primary", use_container_width=True)
+
+    s1, s2 = st.columns(2)
+    with s1:
+        auto_min = s1.selectbox("Auto-audit websites & socials continuously for (minutes)", (0, 5, 10, 20, 30), index=1)
+    with s2:
+        fresh_days = s2.selectbox("Re-verify live website status older than (days)", (7, 30, 90), index=1)
+
+    o1, o2, o3, o4, o5, o6 = st.columns((1.1, 1.2, 1.1, 1.1, 1.0, 1.3))
+    with o1:
+        deep_grid = st.checkbox("Deep Multi-City Grid", value=True)
+    with o2:
+        deep_socials = st.checkbox("Deep Personal Social Search", value=True)
+    with o3:
+        only_verified = st.checkbox("Has Email or Socials", value=False)
+    with o4:
+        include_vault = st.checkbox("Merge Master Vault", value=True)
+    with o5:
+        live_only = st.checkbox("Live Websites Only", value=False)
+    with o6:
+        min_score = st.slider("Min Confidence Score", 0, 100, 0)
+
+    if run_btn:
+        if not industry or not location:
+            st.warning("Please select or enter both an industry and a U.S. state or city.")
+        else:
+            cutoff = (datetime.utcnow() - timedelta(days=fresh_days)).strftime("%Y-%m-%d")
+            with st.spinner("Discovering thousands of businesses from Overture Maps, OpenStreetMap, Web & NPI..."):
+                cands, state_code, q_count, errs = cached_multi_discovery(industry, location, deep_grid)
+
+            vmap = vault_lookup_map([compute_biz_key(c) for c in cands])
+            for c in cands:
+                prep_unscanned(c)
+                v = vmap.get(compute_biz_key(c))
+                if not v:
+                    continue
+                stored = {
+                    k: val for k, val in v.items()
+                    if val not in ("", None) and k not in ("Business Name", "Location", "Website")
+                }
+                if str(stored.get("Last Verified", "")) < cutoff:
+                    for k in ("Phone", "Alt Phone", "Phone Sources", "Confidence Score", "Last Verified", "Website Status"):
+                        stored.pop(k, None)
+                c.update(stored)
+
+            final_records = cands
+            save_businesses_to_vault(final_records, state_code=state_code, industry_tag=industry)
+            save_people_to_vault(final_records, state_code=state_code)
+
+            if include_vault:
+                loc_key = location.strip().lower()
+                is_st = loc_key in STATE_HUBS or len(loc_key) == 2
+                city_q = "" if is_st else location.split(",")[0].strip()
+                vault_rows = query_vault_records(
+                    industry_tag=industry,
+                    state_code=state_code,
+                    location_text=location,
+                    city=city_q,
+                )
+                seen_keys = {compute_biz_key(r) for r in final_records}
+                for vr in vault_rows:
+                    bk = compute_biz_key(vr)
+                    if bk not in seen_keys:
+                        seen_keys.add(bk)
+                        final_records.append(vr)
+
+            execute_batch_enrichment(final_records, scan_limit, auto_min, state_code, industry, cutoff, deep_socials)
+            attach_key_contacts(final_records)
+
+            st.session_state["active_results"] = {
+                "records": final_records,
+                "industry": industry,
+                "location": location,
+                "errs": errs,
+                "state_code": state_code,
+                "cutoff": cutoff,
+            }
+    res = st.session_state.get("active_results")
+    if res:
+        left_queue = get_pending_scans(res["records"], res["cutoff"])
+        if left_queue:
+            st.info(
+                f"**{len(left_queue):,}** businesses are queued for live website health & social profile auditing."
+            )
+            if st.button(f"🔄 Audit & Enrich Next {min(scan_limit, len(left_queue)):,} Businesses Now", type="primary"):
+                execute_batch_enrichment(
+                    res["records"], scan_limit, auto_min, res["state_code"], res["industry"], res["cutoff"], deep_socials
+                )
+                attach_key_contacts(res["records"])
+                st.rerun()
+
+        df = build_display_dataframe(res["records"])
+        if only_verified:
+            df = df[df["Verified"].isin(("Full Verified", "Email Found", "Socials Found"))]
+        if live_only:
+            df = df[df["Website Status"].astype(str).str.startswith("Live")]
+        if min_score > 0:
+            df = df[df["Confidence Score"].fillna(0) >= min_score]
+
+        df["_rank_boost"] = (
+            (df["Key Contact"] != "").astype(int) * 3
+            + (df["Email"] != "").astype(int) * 2
+            + df["Website Status"].astype(str).str.startswith("Live").astype(int)
+        )
+        df = df.sort_values(list(("Confidence Score", "_rank_boost")), ascending=False, na_position="last", kind="stable").drop(
+            columns="_rank_boost"
+        )
+
+        if df.empty:
+            st.error("No businesses matched your current filters. Try relaxing filters or broadening your location.")
+        else:
+            n_live = int(df["Website Status"].astype(str).str.startswith("Live").sum())
+            n_broken = int(df["Website Status"].astype(str).str.startswith(("Broken", "Unreachable", "Parked")).sum())
+            n_social = int(
+                ((df["LinkedIn"] != "") | (df["Facebook"] != "") | (df["Instagram"] != "") | (df["Other Socials"] != "")).sum()
+            )
+            n_email = int((df["Email"] != "").sum())
+            n_people = int((df["Key Contact"] != "").sum())
+            n_p_soc = int(
+                ((df["Key Contact LinkedIn"] != "") | (df["Key Contact Instagram"] != "") | (df["Key Contact Facebook"] != "")).sum()
+            )
+
+            st.success(
+                f"**{len(df):,}** businesses for **{res['industry']}** in **{res['location']}** | "
+                f"Live Sites: **{n_live:,}** • Broken/Down/Parked: **{n_broken:,}** • "
+                f"Company Socials: **{n_social:,}** • Emails: **{n_email:,}** • "
+                f"Decision-Makers: **{n_people:,}** ({n_p_soc:,} with personal socials)"
+            )
+            st.dataframe(df, use_container_width=True, hide_index=True)
+
+            export_df = df.copy()
+            export_df["Company Phone (Dial E164)"] = export_df["Company Phone"].map(to_dial)
+            export_df["Official Phone (Dial E164)"] = export_df["Official Phone"].map(to_dial)
+            safe_slug = "".join(ch if ch.isalnum() else "_" for ch in f"{res['industry']}_{res['location']}").lower()
+            st.download_button(
+                f"⬇️ Download All {len(export_df):,} Enriched Leads (CSV)",
+                export_df.to_csv(index=False).encode("utf-8"),
+                f"{safe_slug}_full_intelligence.csv",
+                "text/csv",
+            )
+
+        if res.get("errs"):
+            with st.expander("Source & Network Diagnostics"):
+                for e in res["errs"]:
+                    st.write(e)
+
+
+if __name__ == "__main__":
+    if "--harvest" in sys.argv:
+        parser = argparse.ArgumentParser(description="Headless US Business & Social Harvester")
+        parser.add_argument("--harvest", action="store_true", help="Run background harvest batches")
+        parser.add_argument("--batches", type=int, default=1, help="Number of state/industry batches")
+        parser.add_argument("--refresh-minutes", type=int, default=15, help="Minutes to re-verify stale sites")
+        args, _ = parser.parse_known_args()
+        run_cli_harvest(batches=args.batches, refresh_minutes=args.refresh_minutes)
+    else:
+        try:
+            render_streamlit_portal()
+        except Exception as fatal_err:
+            import streamlit as st
+            st.error(f"Portal Runtime Error ({type(fatal_err).__name__}): {fatal_err}")
+            st.code(traceback.format_exc(), language="python")
+
