@@ -2060,7 +2060,7 @@ def vault_lookup_map(keys):
         marks = ",".join("?" * len(chunk))
         cur = conn.execute(f"SELECT domain, {', '.join(cols)} FROM businesses WHERE domain IN ({marks})", chunk)
         for row in cur:
-            dom_val = row[0] and b_key = row[0]
+            dom_val = row[0]
             out[dom_val] = dict(zip(names, [x if x is not None else "" for x in row[1:]]))
     conn.close()
     return out
@@ -2079,11 +2079,10 @@ def fetch_key_contacts_map(keys):
             chunk,
         )
         for row in cur:
-            b_key = row
+            b_key = row[0]
             out.setdefault(b_key, tuple(x or "" for x in row[1:]))
     conn.close()
     return out
-
 
 def query_vault_records(industry_tag="", state_code="", location_text="", city=""):
     conn = get_db_conn()
