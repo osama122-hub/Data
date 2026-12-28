@@ -631,7 +631,6 @@ def normalize_social_url(href, kind):
     if any(b in low for b in BAD_SOCIAL_SUBSTRINGS):
         return ""
 
-    # Unwrap redirect wrappers like https://facebook.com...
     if "https://facebook.com" in low or "https://facebook.com" in low:
         qs = parse_qs(urlparse(raw).query)
         if qs.get("u"):
@@ -775,6 +774,10 @@ def pick_best_social(urls, core_dom, name_toks):
 # ==============================================================================
 
 _SEARCH_SEMAPHORE = threading.Semaphore(6)
+
+
+def web_dork_search(query, max_results=8):
+    key = get_serper_key()
 
 # ==============================================================================
 # 9. MULTI-SOURCE HIGH-VOLUME DISCOVERY ENGINE (OVERTURE + OSM + WEB + NPI)
