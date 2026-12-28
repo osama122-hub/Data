@@ -1043,241 +1043,169 @@ def fetch_osm_overpass_places(industry, state_code, city="", errs=None):
                 }
                 out.append(rec)
             return out
-# ==============================================================================
-# 10. SQLITE MASTER VAULT PERSISTENCE & AGGREGATOR POLLUTION AUTO-REPAIR
-# ==============================================================================
-
-BIZ_DB_COLS = [
-    "domain", "business_name", "website", "email", "phone", "alt_phone", "phone_sources",
-    "linkedin", "facebook", "instagram", "other_socials", "verified", "location",
-    "state_code", "industry_tag", "updated_at", "first_seen", "last_verified",
-    "site_status", "site_latency_ms", "accuracy", "email_check",
-]
-SCAN_MERGE_FIELDS = ["email", "phone", "linkedin", "facebook", "instagram", "other_socials"]
-WHOLESALE_FIELDS = ["alt_phone", "phone_sources", "email_check", "accuracy", "site_latency_ms"]
-
-
-def _build_biz_upsert_sql():
-    sets = [
-        "business_name = COALESCE(NULLIF(excluded.business_name, ''), businesses.business_name)",
-        "website = COALESCE(NULLIF(excluded.website, ''), businesses.website)",
-        "verified = CASE WHEN excluded.verified IN ('', 'Not Scanned') THEN COALESCE(businesses.verified, excluded.verified) ELSE excluded.verified END",
-        "state_code = COALESCE(NULLIF(excluded.state_code, ''), businesses.state_code)",
-        "industry_tag = CASE WHEN instr(businesses.industry_tag, excluded.industry_tag) > 0 THEN businesses.industry_tag ELSE trim(businesses.industry_tag || ',' || excluded.industry_tag, ',') END",
-        "first_seen = COALESCE(businesses.first_seen, excluded.first_seen)",
-        "last_verified = COALESCE(NULLIF(excluded.last_verified, ''), businesses.last_verified)",
-        "site_status = COALESCE(NULLIF(excluded.site_status, ''), businesses.site_status)",
-        "updated_at = excluded.updated_at",
-    ]
-    for f in SCAN_MERGE_FIELDS:
-        sets.append(
-            f"{f} = CASE WHEN excluded.last_verified != '' "
-            f"THEN COALESCE(NULLIF(excluded.{f}, ''), businesses.{f}) "
-            f"ELSE COALESCE(NULLIF(businesses.{f}, ''), excluded.{f}) END"
-        )
-    for f in WHOLESALE_FIELDS:
-        sets.append(
-            f"{f} = CASE WHEN excluded.last_verified != '' THEN excluded.{f} "
-            f"ELSE COALESCE(businesses.{f}, excluded.{f}) END"
-        )
-    marks = ", ".join("?" * len(BIZ_DB_COLS))
-    return (
-        f"INSERT INTO businesses ({', '.join(BIZ_DB_COLS)}) VALUES ({marks}) "
-        f"ON CONFLICT(domain) DO UPDATE SET {', '.join(sets)}"
-    )
-
-
-BIZ_UPSERT_SQL = _build_biz_upsert_sql()
-
-PEOPLE_UPSERT_SQL = """
-    INSERT INTO people (
-        pkey, biz_key, business_name, website, person_name, title, email, email_status,
-        linkedin, facebook, instagram, threads, phone, phone_source, source, source_url,
-        confidence, state_code, location, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(pkey) DO UPDATE SET
-        title = COALESCE(NULLIF(excluded.title, ''), people.title),
-        email = COALESCE(NULLIF(excluded.email, ''), people.email),
-        email_status = COALESCE(NULLIF(excluded.email_status, ''), people.email_status),
-        linkedin = COALESCE(NULLIF(excluded.linkedin, ''), people.linkedin),
-        facebook = COALESCE(NULLIF(excluded.facebook, ''), people.facebook),
-        instagram = COALESCE(NULLIF(excluded.instagram, ''), people.instagram),
-        threads = COALESCE(NULLIF(excluded.threads, ''), people.threads),
-        phone = CASE WHEN COALESCE(people.phone, '') = '' THEN excluded.phone ELSE people.phone END,
-        phone_source = CASE WHEN COALESCE(people.phone, '') = '' THEN excluded.phone_source ELSE people.phone_source END,
-        source_url = COALESCE(NULLIF(excluded.source_url, ''), people.source_url),
-        confidence = MIN(100, MAX(people.confidence, excluded.confidence)
-            + CASE WHEN instr(people.source, excluded.source) > 0 THEN 0 ELSE 10 END),
-        source = CASE
-            WHEN instr(people.source, excluded.source) > 0 THEN people.source
-            ELSE people.source || ' + ' || excluded.source
-        END,
-        updated_at = excluded.updated_at
-"""
-
-
-def _ensure_columns(conn, table, cols):
-    have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
-    for name, typ in cols:
-        if name not in have:
-            conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {typ}")
-
-
-def get_db_conn():
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS businesses (
-            domain TEXT PRIMARY KEY,
-            business_name TEXT,
-            website TEXT,
-            email TEXT,
-            phone TEXT,
-            linkedin TEXT,
-            facebook TEXT,
-            instagram TEXT,
-            other_socials TEXT,
-            verified TEXT,
-            location TEXT,
-            state_code TEXT,
-            industry_tag TEXT,
-            updated_at TEXT
-        )
-    """)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS people (
-            pkey TEXT PRIMARY KEY,
-            biz_key TEXT,
-            business_name TEXT,
-            website TEXT,
-            person_name TEXT,
-            title TEXT,
-            email TEXT,
-            email_status TEXT,
-            linkedin TEXT,
-            phone TEXT,
-            source TEXT,
-            source_url TEXT,
-            confidence INTEGER,
-            state_code TEXT,
-            location TEXT,
-            updated_at TEXT
-        )
-    """)
-    _ensure_columns(conn, "businesses", [
-        ("alt_phone", "TEXT"), ("phone_sources", "TEXT"), ("first_seen", "TEXT"),
-        ("last_verified", "TEXT"), ("site_status", "TEXT"), ("site_latency_ms", "INTEGER"),
-        ("accuracy", "INTEGER"), ("email_check", "TEXT"),
-    ])
-    _ensure_columns(conn, "people", [
-        ("facebook", "TEXT"), ("instagram", "TEXT"), ("threads", "TEXT"),
-        ("phone_source", "TEXT"), ("li_checked", "INTEGER DEFAULT 0"),
-    ])
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_biz_state ON businesses(state_code)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_biz_status ON businesses(site_status)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_people_state ON people(state_code)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_people_biz ON people(biz_key)")
-    conn.commit()
-    return conn
-
-
-def repair_aggregator_pollution():
-    conn = get_db_conn()
-    rows = conn.execute("SELECT domain, business_name, location FROM businesses").fetchall()
-    bad_domains = [d for d, _, _ in rows if d and is_aggregator_host(d)]
-    if not bad_domains:
-        conn.close()
-        return 0
-    repaired = 0
-    for old_dom in bad_domains:
-        conn.execute("DELETE FROM people WHERE biz_key = ?", (old_dom,))
-        row = conn.execute("SELECT business_name, location FROM businesses WHERE domain = ?", (old_dom,)).fetchone()
-        if row:
-            nk = re.sub(r"[^a-z0-9]", "", str(row[0] or "").lower())
-            new_key = f"local_{nk}_{str(row[1] or '')[:35]}"
-            conn.execute(
-                """
-                UPDATE OR IGNORE businesses
-                SET domain = ?, website = '', site_status = 'No Website',
-                    linkedin = '', facebook = '', instagram = '', other_socials = '',
-                    email = '', email_check = '', last_verified = '', verified = 'Phone Only'
-                WHERE domain = ?
-                """,
-                (new_key, old_dom),
-            )
-            conn.execute("DELETE FROM businesses WHERE domain = ?", (old_dom,))
-            repaired += 1
-    conn.commit()
-    conn.close()
-    return repaired
-
-
-def compute_biz_key(r):
-    site = str(r.get("Website", "") or "").strip()
-    if site and is_valid_company_site(site):
-        dom = root_domain(site)
-        if dom:
-            return dom
-    nk = re.sub(r"[^a-z0-9]", "", str(r.get("Business Name", "")).lower())
-    return f"local_{nk}_{str(r.get('Location', ''))[:35]}"
-
-
-def save_businesses_to_vault(records, state_code="", industry_tag=""):
-    if not records:
-        return 0
-    now = datetime.utcnow().isoformat()
-    today = now[:10]
-    tag = industry_tag.lower().strip()
-    rows = []
-    for r in records:
-        score = r.get("Confidence Score")
-        lat = r.get("Site Latency (ms)")
-        raw_site = str(r.get("Website", "") or "").strip()
-        clean_ws = raw_site if (raw_site and is_valid_company_site(raw_site)) else ""
-        rows.append((
-            compute_biz_key(r),
-            r.get("Business Name", ""),
-            clean_ws,
-            r.get("Email", ""),
-            r.get("Phone", ""),
-            r.get("Alt Phone", ""),
-            r.get("Phone Sources", ""),
-            r.get("LinkedIn", ""),
-            r.get("Facebook", ""),
-            r.get("Instagram", ""),
-            r.get("Other Socials", ""),
-            r.get("Verified", ""),
-            r.get("Location", ""),
-            r.get("_state") or state_code,
-            tag,
-            now,
-            today,
-            r.get("Last Verified", ""),
-            r.get("Website Status", ""),
-            int(lat) if str(lat).isdigit() else None,
-            int(score) if str(score).isdigit() else None,
-            r.get("Email Check", ""),
-        ))
-    conn = get_db_conn()
-    conn.executemany(BIZ_UPSERT_SQL, rows)
-    conn.commit()
-    conn.close()
-    return len(rows)
-
-
-def save_people_to_vault(records, state_code=""):
-    now = datetime.utcnow().isoformat()
-    rows = []
-    for r in records:
-        people = r.get("_people") or []
-        if not people:
+        except Exception:
             continue
-        key = compute_biz_key(r)
-        st_code = r.get("_state") or state_code
-        raw_site = str(r.get("Website", "") or "").strip()
-        clean_ws = raw_site if (raw_site and is_valid_company_site(raw_site)) else ""
-        for p in people:
-            name = str(p.get("name", "")).strip()
-            nk = re.sub(r"[^a-z]", "", name.lower())
-            if not nk:
+    return []
+
+
+def _ddg_discovery_query(q, city_label, errs):
+    out = []
+    try:
+        time.sleep(random.uniform(0.15, 0.45))
+        with DDGS() as d:
+            for r in d.text(q, region="us-en", backend="auto", max_results=30):
+                href = r.get("href", "")
+                raw_title = r.get("title", "")
+                title_clean = re.split(r"[|\-\u2013\u2014:]", raw_title)[0].strip()
+                if href and is_valid_company_site(href) and not is_listicle_title(title_clean):
+                    out.append({
+                        "Business Name": title_clean if 2 < len(title_clean) < 70 else root_domain(href),
+                        "Website": normalize_website_url(href),
+                        "Phone": clean_phone(r.get("body", "")),
+                        "Location": city_label,
+                    })
+    except Exception as e:
+        errs.append(f"DDGS: {type(e).__name__}")
+    return out
+
+
+def _serper_discovery_query(q, city_label, deep_places, serper_key, errs):
+    out = []
+    hdrs = {"X-API-KEY": serper_key, "Content-Type": "application/json"}
+    r = requests.post(WEB_SEARCH_URL, headers=hdrs, json={"q": q, "gl": "us", "hl": "en", "num": 20}, timeout=10)
+    if r.status_code != 200:
+        errs.append(f"Serper HTTP {r.status_code}")
+        return None
+    for it in r.json().get("organic", []):
+        lk = it.get("link", "")
+        tt = re.split(r"[|\-\u2013\u2014:]", it.get("title", ""))[0].strip()
+        if lk and is_valid_company_site(lk) and not is_listicle_title(tt):
+            out.append({
+                "Business Name": tt if 2 < len(tt) < 70 else root_domain(lk),
+                "Website": normalize_website_url(lk),
+                "Phone": clean_phone(it.get("snippet", "")),
+                "Location": city_label,
+            })
+    for pg in ([1, 2] if deep_places else [1]):
+        payload = {"q": q, "gl": "us", "hl": "en"}
+        if pg > 1:
+            payload["page"] = pg
+        rm = requests.post(MAP_SEARCH_URL, headers=hdrs, json=payload, timeout=10).json()
+        for it in rm.get("places", []):
+            ws = it.get("website", "")
+            bname = it.get("title", "").strip()
+            if not bname:
                 continue
+            valid_ws = normalize_website_url(ws) if (ws and is_valid_company_site(ws)) else ""
+            out.append({
+                "Business Name": bname,
+                "Website": valid_ws,
+                "Phone": clean_phone(it.get("phoneNumber", "")),
+                "Location": it.get("address") or city_label,
+            })
+    return out
+
+
+def _web_discovery_worker(q, city_label, deep_places, errs):
+    skey = get_serper_key()
+    if skey:
+        try:
+            res = _serper_discovery_query(q, city_label, deep_places, skey, errs)
+            if res is not None:
+                return res
+        except Exception as e:
+            errs.append(f"Serper: {type(e).__name__}")
+    return _ddg_discovery_query(q, city_label, errs)
+
+
+def _tidy_npi_name(s):
+    return " ".join(w if (w.isupper() and len(w) <= 3) else w.capitalize() for w in str(s).split())
+
+
+def _npi_single_query(tax, city, state_code, errs):
+    out = []
+    params = {"version": "2.1", "enumeration_type": "NPI-2", "taxonomy_description": tax, "city": city, "limit": 200}
+    if state_code:
+        params["state"] = state_code
+    try:
+        data = requests.get(NPI_API_URL, params=params, headers=get_headers(), timeout=12).json()
+    except Exception as e:
+        errs.append(f"NPI: {type(e).__name__}")
+        return out
+    for it in data.get("results", []):
+        b = it.get("basic", {})
+        org = str(b.get("organization_name", "")).strip()
+        if not org:
+            continue
+        addrs = it.get("addresses", [])
+        ad = next((a for a in addrs if a.get("address_purpose") == "LOCATION"), addrs[0] if addrs else {})
+        zip5 = str(ad.get("postal_code", ""))[:5]
+        loc_parts = [ad.get("address_1", ""), ad.get("city", ""), f"{ad.get('state', '')} {zip5}".strip()]
+        loc = ", ".join(x for x in loc_parts if x) or city
+        people = []
+        auth_name = f"{b.get('authorized_official_first_name', '')} {b.get('authorized_official_last_name', '')}".strip()
+        if auth_name:
+            people.append({
+                "name": _tidy_npi_name(auth_name),
+                "title": _tidy_npi_name(b.get("authorized_official_title_or_position", "")),
+                "email": "",
+                "linkedin": "",
+                "facebook": "",
+                "instagram": "",
+                "threads": "",
+                "phone": clean_phone(b.get("authorized_official_telephone_number", "")),
+                "phone_source": "NPI Registry",
+                "source": "NPI Registry",
+                "source_url": f"https://hhs.gov{it.get('number', '')}",
+                "confidence": 85,
+            })
+        out.append({
+            "Business Name": org.title(),
+            "Website": "",
+            "Phone": clean_phone(ad.get("telephone_number", "")),
+            "Location": loc,
+            "_people": people,
+        })
+    return out
+
+
+def fetch_npi_registry_supplement(industry, state_code, cities, errs):
+    low = industry.lower()
+    if not any(k in low for k in HEALTH_KEYWORDS):
+        return []
+    taxes = ["Clinic/Center", "General Acute Care Hospital"]
+    for keys, vals in NPI_TAXONOMY_MAP:
+        if any(k in low for k in keys):
+            taxes = vals
+            break
+    clean_cities = [
+        c.split(",")[0].strip()
+        for c in cities
+        if not c.startswith(("North ", "South ", "East ", "West ", "Downtown ", "Midtown ", "Central "))
+    ][:10]
+    jobs = [(t, c) for c in clean_cities for t in taxes][:18]
+    out = []
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for res in pool.map(lambda j: _npi_single_query(j[0], j[1], state_code, errs), jobs):
+            out.extend(res)
+    return out
+
+
+def merge_npi_officials_into_businesses(dedup_map):
+    npi_by_phone = {}
+    for it in dedup_map.values():
+        if it.get("_people") and not it["Website"] and it.get("Phone"):
+            npi_by_phone[digits10(it["Phone"])] = it
+    merged_ids = set()
+    for it in dedup_map.values():
+        if not it["Website"] or not it.get("Phone"):
+            continue
+        match = npi_by_phone.get(digits10(it["Phone"]))
+        if match and id(match) not in merged_ids and (name_tokens(it["Business Name"]) & name_tokens(match["Business Name"])):
+            it["_people"] = list(it.get("_people", [])) + match["_people"]
+            it["_npi_phone"] = match["Phone"]
+            merged_ids.add(id(match))
+    return {k: v for k, v in dedup_map.items() if id(v) not in merged_ids}
+
+
+def run_full_discovery(industry, location, deep_places=True, max_grid_cities=16):
