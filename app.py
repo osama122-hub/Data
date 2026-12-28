@@ -1284,18 +1284,18 @@ def run_full_discovery(industry, location, deep_places=True, max_grid_cities=16)
 # 10. SQLITE MASTER VAULT PERSISTENCE & AGGREGATOR POLLUTION AUTO-REPAIR
 # ==============================================================================
 
-BIZ_DB_COLS = [
+BIZ_DB_COLS = (
     "domain", "business_name", "website", "email", "phone", "alt_phone", "phone_sources",
     "linkedin", "facebook", "instagram", "other_socials", "verified", "location",
     "state_code", "industry_tag", "updated_at", "first_seen", "last_verified",
     "site_status", "site_latency_ms", "accuracy", "email_check",
-]
-SCAN_MERGE_FIELDS = ["email", "phone", "linkedin", "facebook", "instagram", "other_socials"]
-WHOLESALE_FIELDS = ["alt_phone", "phone_sources", "email_check", "accuracy", "site_latency_ms"]
+)
+SCAN_MERGE_FIELDS = ("email", "phone", "linkedin", "facebook", "instagram", "other_socials")
+WHOLESALE_FIELDS = ("alt_phone", "phone_sources", "email_check", "accuracy", "site_latency_ms")
 
 
 def _build_biz_upsert_sql():
-    sets = [
+    sets = list((
         "business_name = COALESCE(NULLIF(excluded.business_name, ''), businesses.business_name)",
         "website = COALESCE(NULLIF(excluded.website, ''), businesses.website)",
         "verified = CASE WHEN excluded.verified IN ('', 'Not Scanned') THEN COALESCE(businesses.verified, excluded.verified) ELSE excluded.verified END",
@@ -1305,7 +1305,7 @@ def _build_biz_upsert_sql():
         "last_verified = COALESCE(NULLIF(excluded.last_verified, ''), businesses.last_verified)",
         "site_status = COALESCE(NULLIF(excluded.site_status, ''), businesses.site_status)",
         "updated_at = excluded.updated_at",
-    ]
+    ))
     for f in SCAN_MERGE_FIELDS:
         sets.append(
             f"{f} = CASE WHEN excluded.last_verified != '' "
@@ -1374,15 +1374,15 @@ def get_db_conn():
         "phone TEXT, source TEXT, source_url TEXT, confidence INTEGER, state_code TEXT, "
         "location TEXT, updated_at TEXT)"
     )
-    _ensure_columns(conn, "businesses", [
+    _ensure_columns(conn, "businesses", (
         ("alt_phone", "TEXT"), ("phone_sources", "TEXT"), ("first_seen", "TEXT"),
         ("last_verified", "TEXT"), ("site_status", "TEXT"), ("site_latency_ms", "INTEGER"),
         ("accuracy", "INTEGER"), ("email_check", "TEXT"),
-    ])
-    _ensure_columns(conn, "people", [
+    ))
+    _ensure_columns(conn, "people", (
         ("facebook", "TEXT"), ("instagram", "TEXT"), ("threads", "TEXT"),
         ("phone_source", "TEXT"), ("li_checked", "INTEGER DEFAULT 0"),
-    ])
+    ))
     conn.execute("CREATE INDEX IF NOT EXISTS idx_biz_state ON businesses(state_code)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_biz_status ON businesses(site_status)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_people_state ON people(state_code)")
@@ -1403,8 +1403,9 @@ def repair_aggregator_pollution():
         conn.execute("DELETE FROM people WHERE biz_key = ?", (old_dom,))
         row = conn.execute("SELECT business_name, location FROM businesses WHERE domain = ?", (old_dom,)).fetchone()
         if row:
-            nk = re.sub(r"[^a-z0-9]", "", str(row or "").lower())
-            new_key = f"local_{nk}_{str(row or '')[:35]}"
+            b_name, b_loc = row
+            nk = re.sub(r"[^a-z0-9]", "", str(b_name or "").lower())
+            new_key = f"local_{nk}_{str(b_loc or '')[:35]}"
             conn.execute(
                 "UPDATE OR IGNORE businesses SET domain = ?, website = '', site_status = 'No Website', "
                 "linkedin = '', facebook = '', instagram = '', other_socials = '', "
@@ -1434,7 +1435,7 @@ def save_businesses_to_vault(records, state_code="", industry_tag=""):
     now = datetime.utcnow().isoformat()
     today = now[:10]
     tag = industry_tag.lower().strip()
-    rows =
+    rows = list()
     for r in records:
         score = r.get("Confidence Score")
         lat = r.get("Site Latency (ms)")
@@ -1473,9 +1474,9 @@ def save_businesses_to_vault(records, state_code="", industry_tag=""):
 
 def save_people_to_vault(records, state_code=""):
     now = datetime.utcnow().isoformat()
-    rows =
+    rows = list()
     for r in records:
-        people = r.get("_people") or
+        people = r.get("_people") or list()
         if not people:
             continue
         key = compute_biz_key(r)
@@ -1499,134 +1500,6 @@ def save_people_to_vault(records, state_code=""):
                 email,
                 "Found on site" if email else "",
                 p.get("linkedin", ""),
-                p.get("facebook", ""),
-                p.get("instagram", ""),
-                p.get("threads", ""),
-                phone,
-                (p.get("phone_source") or p.get("source", "")) if phone else "",
-                p.get("source", ""),
-                p.get("source_url", ""),
-                int(p.get("confidence", 55)),
-                st_code,
-                r.get("Location", ""),
-                now,
-            ))
-    if not rows:
-        return 0
-    conn = get_db_conn()
-    conn.executemany(PEOPLE_UPSERT_SQL, rows)
-    conn.commit()
-    conn.close()
-    return len(rows)
-
-
-def vault_lookup_map(keys):
-    cols = [
-        "business_name", "website", "email", "phone", "alt_phone", "phone_sources",
-        "linkedin", "facebook", "instagram", "other_socials", "verified", "location",
-        "site_status", "site_latency_ms", "last_verified", "accuracy", "email_check",
-    ]
-    names = [
-        "Business Name", "Website", "Email", "Phone", "Alt Phone", "Phone Sources",
-        "LinkedIn", "Facebook", "Instagram", "Other Socials", "Verified", "Location",
-        "Website Status", "Site Latency (ms)", "Last Verified", "Confidence Score", "Email Check",
-    ]
-    out = {}
-    keys = list(dict.fromkeys(keys))
-    conn = get_db_conn()
-    for i in range(0, len(keys), 500):
-        chunk = keys[i:i + 500]
-        marks = ",".join("?" * len(chunk))
-        cur = conn.execute(f"SELECT domain, {', '.join(cols)} FROM businesses WHERE domain IN ({marks})", chunk)
-        for row in cur:
-            out[row] = dict(zip(names, [x if x is not None else "" for x in row[1:]]))
-    conn.close()
-    return out
-
-
-def fetch_key_contacts_map(keys):
-    out = {}
-    keys = list(dict.fromkeys(keys))
-    conn = get_db_conn()
-    for i in range(0, len(keys), 500):
-        chunk = keys[i:i + 500]
-        marks = ",".join("?" * len(chunk))
-        cur = conn.execute(
-            f"SELECT biz_key, person_name, title, email, linkedin, facebook, instagram, threads, phone, phone_source "
-            f"FROM people WHERE biz_key IN ({marks}) ORDER BY confidence DESC",
-            chunk,
-        )
-        for row in cur:
-            out.setdefault(row, tuple(x or "" for x in row[1:]))
-    conn.close()
-    return out
-
-
-def query_vault_records(industry_tag="", state_code="", location_text="", city=""):
-    conn = get_db_conn()
-    clauses, params =,
-    if industry_tag:
-        clauses.append("LOWER(industry_tag) LIKE ?")
-        params.append(f"%{industry_tag.lower().strip()}%")
-    if state_code:
-        clauses.append("UPPER(state_code) = ?")
-        params.append(state_code.upper())
-    if city:
-        clauses.append("LOWER(location) LIKE ?")
-        params.append(f"%{city.lower().strip()}%")
-    elif location_text and not state_code:
-        clauses.append("LOWER(location) LIKE ?")
-        params.append(f"%{location_text.lower().strip()}%")
-    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-    cur = conn.execute(
-        f"SELECT business_name, website, email, phone, alt_phone, phone_sources, linkedin, "
-        f"facebook, instagram, other_socials, verified, location, site_status, "
-        f"site_latency_ms, last_verified, accuracy, email_check "
-        f"FROM businesses {where_sql} ORDER BY COALESCE(accuracy, 0) DESC LIMIT 50000",
-        params,
-    )
-    rows = cur.fetchall()
-    conn.close()
-    cols = [
-        "Business Name", "Website", "Email", "Phone", "Alt Phone", "Phone Sources", "LinkedIn",
-        "Facebook", "Instagram", "Other Socials", "Verified", "Location", "Website Status",
-        "Site Latency (ms)", "Last Verified", "Confidence Score", "Email Check",
-    ]
-    return [dict(zip(cols, [x if x is not None else "" for x in row])) for row in rows]
-
-
-def fetch_stale_businesses(limit=500):
-    conn = get_db_conn()
-    rows = conn.execute(
-        "SELECT business_name, website, email, phone, phone_sources, linkedin, facebook, "
-        "instagram, other_socials, location, state_code FROM businesses "
-        "WHERE website IS NOT NULL AND website != '' "
-        "ORDER BY COALESCE(last_verified, '') ASC, updated_at ASC LIMIT ?",
-        (limit,),
-    ).fetchall()
-    conn.close()
-    keys = [
-        "Business Name", "Website", "Email", "Phone", "Phone Sources",
-        "LinkedIn", "Facebook", "Instagram", "Other Socials", "Location", "_state",
-    ]
-    return [dict(zip(keys, [x or "" for x in row])) for row in rows]
-
-
-def get_vault_metrics():
-    conn = get_db_conn()
-    total = conn.execute("SELECT COUNT(*) FROM businesses").fetchone()
-    social = conn.execute(
-        "SELECT COUNT(*) FROM businesses WHERE linkedin != '' OR facebook != '' OR instagram != '' OR other_socials != ''"
-    ).fetchone()
-    email = conn.execute("SELECT COUNT(*) FROM businesses WHERE email != ''").fetchone()
-    live_sites = conn.execute("SELECT COUNT(*) FROM businesses WHERE site_status LIKE 'Live%'").fetchone()
-    p_total = conn.execute("SELECT COUNT(*) FROM people").fetchone()
-    p_soc = conn.execute(
-        "SELECT COUNT(*) FROM people WHERE linkedin != '' OR facebook != '' OR instagram != '' OR threads != ''"
-    ).fetchone()
-    conn.close()
-    return total, social, email, live_sites, p_total, p_soc
-
 
 # ==============================================================================
 # 11. CLI BACKGROUND HARVESTER (OPTIONAL HEADLESS EXECUTION)
