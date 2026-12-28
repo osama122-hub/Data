@@ -1027,7 +1027,6 @@ def web_dork_search(query, max_results=8):
     key = get_serper_key()
 
 # ==============================================================================
-# ==============================================================================
 # 9. MULTI-SOURCE HIGH-VOLUME DISCOVERY ENGINE (OVERTURE + OSM + WEB + NPI)
 # ==============================================================================
 
@@ -1438,6 +1437,76 @@ def merge_npi_officials_into_businesses(dedup_map):
             merged_ids.add(id(match))
     return {k: v for k, v in dedup_map.items() if id(v) not in merged_ids}
 
+def run_full_discovery(industry, location, deep_places=True, max_grid_cities=16):
+    is_state, state_code, cities = resolve_location_grid(location)
+    categories = resolve_industry_categories(industry)
+
+    q_pairs = list()
+    limit_cities = cities[:max_grid_cities] if deep_places else cities[:10]
+    for i, city_lbl in enumerate(limit_cities):
+        cat_term = categories[i % len(categories)]
+        q_pairs.append((f"{cat_term} in {city_lbl}", city_lbl))
+        if deep_places and i < 6:
+            alt_cat = categories[(i + 1) % len(categories)]
+            if alt_cat != cat_term:
+                q_pairs.append((f"{alt_cat} in {city_lbl}", city_lbl))
+
+    city_filter = "" if is_state else location.split(",")[0].strip()
+    errs, raw = list(), list()
+
+    def _overture_job():
+        try:
+            rows = fetch_overture_places(industry, state_code, city_filter, limit=25000)
+            for r in rows:
+                if r["Website"] and not is_valid_company_site(r["Website"]):
+                    r["Website"] = ""
+            return rows
+        except Exception as e:
+            errs.append(f"Overture: {type(e).__name__}: {e}")
+            return list()
+
+    pool = ThreadPoolExecutor(max_workers=24)
+    futs = [
+        pool.submit(_overture_job),
+        pool.submit(fetch_osm_overpass_places, industry, state_code, city_filter, errs),
+        pool.submit(fetch_npi_registry_supplement, industry, state_code, cities, errs),
+    ]
+    for q, label in q_pairs:
+        futs.append(pool.submit(_web_discovery_worker, q, label, deep_places, errs))
+
+    try:
+        for f in as_completed(futs, timeout=DISCOVERY_TIME_BUDGET):
+            try:
+                raw.extend(f.result())
+            except Exception as e:
+                errs.append(f"Source warning: {type(e).__name__}")
+    except FutTimeout:
+        errs.append("Some slow sources timed out and were skipped.")
+    pool.shutdown(wait=False, cancel_futures=True)
+
+    dedup = {}
+    for it in raw:
+        site = it.get("Website", "")
+        d = root_domain(site) if site and is_valid_company_site(site) else ""
+        nk = re.sub(r"[^a-z0-9]", "", str(it.get("Business Name", "")).lower())
+        if not d and not nk:
+            continue
+        key = d if d else f"local_{nk}_{str(it.get('Location', ''))[:35]}"
+        if key in dedup:
+            existing = dedup[key]
+            if not existing.get("Phone") and it.get("Phone"):
+                existing["Phone"] = it["Phone"]
+            if not existing.get("Website") and d:
+                existing["Website"] = site
+            for sc_col in ("LinkedIn", "Facebook", "Instagram", "Other Socials", "Email"):
+                if not existing.get(sc_col) and it.get(sc_col):
+                    existing[sc_col] = it[sc_col]
+            continue
+        dedup[key] = it
+
+    dedup = merge_npi_officials_into_businesses(dedup)
+    ordered = sorted(dedup.values(), key=lambda x: (0 if x.get("Website") else 1, x.get("Business Name", "")))
+    return ordered, state_code, len(q_pairs), list(dict.fromkeys(errs))
 
 # ==============================================================================
 # 10. SQLITE MASTER VAULT PERSISTENCE & AGGREGATOR POLLUTION AUTO-REPAIR
