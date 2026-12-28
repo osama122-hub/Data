@@ -211,6 +211,58 @@ GENERIC_BUSINESS_WORDS = {
 BLOCK_HTTP_CODES = {401, 403, 405, 406, 429, 503}
 
 # ==============================================================================
+# 2. COMPLETE 50-STATE GEOGRAPHY & BOUNDING BOXES
+# ==============================================================================
+
+STATE_HUBS = {
+    "alabama": ("AL", ("Birmingham, AL", "Montgomery, AL", "Huntsville, AL", "Mobile, AL", "Tuscaloosa, AL", "Hoover, AL", "Dothan, AL", "Auburn, AL", "Decatur, AL", "Madison, AL")),
+    "alaska": ("AK", ("Anchorage, AK", "Fairbanks, AK", "Juneau, AK", "Wasilla, AK", "Sitka, AK", "Ketchikan, AK")),
+    "arizona": ("AZ", ("Phoenix, AZ", "Tucson, AZ", "Mesa, AZ", "Chandler, AZ", "Gilbert, AZ", "Glendale, AZ", "Scottsdale, AZ", "Peoria, AZ", "Tempe, AZ", "Surprise, AZ", "Yuma, AZ", "Flagstaff, AZ", "Goodyear, AZ", "Buckeye, AZ")),
+    "arkansas": ("AR", ("Little Rock, AR", "Fayetteville, AR", "Fort Smith, AR", "Springdale, AR", "Jonesboro, AR", "Rogers, AR", "Conway, AR", "Bentonville, AR")),
+    "california": ("CA", ("Los Angeles, CA", "San Francisco, CA", "San Diego, CA", "San Jose, CA", "Sacramento, CA", "Fresno, CA", "Long Beach, CA", "Oakland, CA", "Bakersfield, CA", "Anaheim, CA", "Irvine, CA", "Santa Ana, CA", "Riverside, CA", "Stockton, CA", "Chula Vista, CA", "Fremont, CA", "San Bernardino, CA", "Modesto, CA", "Fontana, CA", "Oxnard, CA", "Moreno Valley, CA", "Huntington Beach, CA", "Glendale, CA", "Santa Clarita, CA", "Oceanside, CA", "Rancho Cucamonga, CA", "Santa Rosa, CA", "Ontario, CA", "Elk Grove, CA", "Corona, CA")),
+    "colorado": ("CO", ("Denver, CO", "Colorado Springs, CO", "Aurora, CO", "Fort Collins, CO", "Lakewood, CO", "Thornton, CO", "Arvada, CO", "Westminster, CO", "Pueblo, CO", "Boulder, CO", "Centennial, CO", "Greeley, CO", "Longmont, CO", "Loveland, CO")),
+    "connecticut": ("CT", ("Bridgeport, CT", "Stamford, CT", "New Haven, CT", "Hartford, CT", "Waterbury, CT", "Norwalk, CT", "Danbury, CT", "New Britain, CT", "West Hartford, CT", "Greenwich, CT")),
+    "delaware": ("DE", ("Wilmington, DE", "Dover, DE", "Newark, DE", "Middletown, DE", "Smyrna, DE", "Milford, DE")),
+    "florida": ("FL", ("Miami, FL", "Orlando, FL", "Tampa, FL", "Jacksonville, FL", "Fort Lauderdale, FL", "St. Petersburg, FL", "Hialeah, FL", "Port St. Lucie, FL", "Cape Coral, FL", "Tallahassee, FL", "Pembroke Pines, FL", "Hollywood, FL", "Gainesville, FL", "Miramar, FL", "Coral Springs, FL", "Clearwater, FL", "Palm Bay, FL", "West Palm Beach, FL", "Lakeland, FL", "Pompano Beach, FL", "Davie, FL", "Boca Raton, FL", "Sunrise, FL", "Deltona, FL", "Plantation, FL", "Fort Myers, FL", "Sarasota, FL", "Naples, FL")),
+    "georgia": ("GA", ("Atlanta, GA", "Augusta, GA", "Columbus, GA", "Macon, GA", "Savannah, GA", "Athens, GA", "Sandy Springs, GA", "Roswell, GA", "Johns Creek, GA", "Albany, GA", "Warner Robins, GA", "Alpharetta, GA", "Marietta, GA", "Valdosta, GA", "Smyrna, GA", "Brookhaven, GA")),
+    "hawaii": ("HI", ("Honolulu, HI", "East Honolulu, HI", "Pearl City, HI", "Hilo, HI", "Kailua, HI", "Waipahu, HI", "Kahului, HI")),
+    "idaho": ("ID", ("Boise, ID", "Meridian, ID", "Nampa, ID", "Idaho Falls, ID", "Caldwell, ID", "Pocatello, ID", "Coeur d'Alene, ID", "Twin Falls, ID")),
+    "illinois": ("IL", ("Chicago, IL", "Aurora, IL", "Naperville, IL", "Joliet, IL", "Rockford, IL", "Springfield, IL", "Elgin, IL", "Peoria, IL", "Champaign, IL", "Waukegan, IL", "Cicero, IL", "Evanston, IL", "Schaumburg, IL", "Bloomington, IL", "Arlington Heights, IL", "Decatur, IL")),
+    "indiana": ("IN", ("Indianapolis, IN", "Fort Wayne, IN", "Evansville, IN", "South Bend, IN", "Carmel, IN", "Fishers, IN", "Bloomington, IN", "Hammond, IN", "Gary, IN", "Lafayette, IN", "Muncie, IN", "Noblesville, IN", "Terre Haute, IN")),
+    "iowa": ("IA", ("Des Moines, IA", "Cedar Rapids, IA", "Davenport, IA", "Sioux City, IA", "Iowa City, IA", "Waterloo, IA", "West Des Moines, IA", "Ames, IA", "Ankeny, IA")),
+    "kansas": ("KS", ("Wichita, KS", "Overland Park, KS", "Kansas City, KS", "Olathe, KS", "Topeka, KS", "Lawrence, KS", "Shawnee, KS", "Manhattan, KS")),
+    "kentucky": ("KY", ("Louisville, KY", "Lexington, KY", "Bowling Green, KY", "Owensboro, KY", "Covington, KY", "Richmond, KY", "Georgetown, KY", "Florence, KY")),
+    "louisiana": ("LA", ("New Orleans, LA", "Baton Rouge, LA", "Shreveport, LA", "Metairie, LA", "Lafayette, LA", "Lake Charles, LA", "Kenner, LA", "Bossier City, LA", "Monroe, LA")),
+    "maine": ("ME", ("Portland, ME", "Lewiston, ME", "Bangor, ME", "South Portland, ME", "Auburn, ME", "Biddeford, ME")),
+    "maryland": ("MD", ("Baltimore, MD", "Columbia, MD", "Germantown, MD", "Silver Spring, MD", "Waldorf, MD", "Frederick, MD", "Ellicott City, MD", "Glen Burnie, MD", "Rockville, MD", "Bethesda, MD", "Gaithersburg, MD", "Bowie, MD", "Towson, MD")),
+    "massachusetts": ("MA", ("Boston, MA", "Worcester, MA", "Springfield, MA", "Cambridge, MA", "Lowell, MA", "Brockton, MA", "New Bedford, MA", "Quincy, MA", "Lynn, MA", "Fall River, MA", "Newton, MA", "Somerville, MA", "Lawrence, MA", "Framingham, MA", "Haverhill, MA", "Waltham, MA")),
+    "michigan": ("MI", ("Detroit, MI", "Grand Rapids, MI", "Warren, MI", "Sterling Heights, MI", "Ann Arbor, MI", "Lansing, MI", "Flint, MI", "Dearborn, MI", "Livonia, MI", "Troy, MI", "Westland, MI", "Kalamazoo, MI", "Farmington Hills, MI", "Southfield, MI", "Rochester Hills, MI")),
+    "minnesota": ("MN", ("Minneapolis, MN", "St. Paul, MN", "Rochester, MN", "Duluth, MN", "Bloomington, MN", "Brooklyn Park, MN", "Plymouth, MN", "Woodbury, MN", "Maple Grove, MN", "St. Cloud, MN", "Eagan, MN")),
+    "mississippi": ("MS", ("Jackson, MS", "Gulfport, MS", "Southaven, MS", "Biloxi, MS", "Hattiesburg, MS", "Olive Branch, MS", "Tupelo, MS", "Meridian, MS")),
+    "missouri": ("MO", ("Kansas City, MO", "St. Louis, MO", "Springfield, MO", "Columbia, MO", "Independence, MO", "Lee's Summit, MO", "O'Fallon, MO", "St. Joseph, MO", "St. Charles, MO", "Blue Springs, MO", "Joplin, MO")),
+    "montana": ("MT", ("Billings, MT", "Missoula, MT", "Great Falls, MT", "Bozeman, MT", "Butte, MT", "Helena, MT", "Kalispell, MT")),
+    "nebraska": ("NE", ("Omaha, NE", "Lincoln, NE", "Bellevue, NE", "Grand Island, NE", "Kearney, NE", "Fremont, NE")),
+    "nevada": ("NV", ("Las Vegas, NV", "Henderson, NV", "Reno, NV", "North Las Vegas, NV", "Sparks, NV", "Carson City, NV")),
+    "new hampshire": ("NH", ("Manchester, NH", "Nashua, NH", "Concord, NH", "Dover, NH", "Rochester, NH", "Keene, NH", "Portsmouth, NH")),
+    "new jersey": ("NJ", ("Newark, NJ", "Jersey City, NJ", "Paterson, NJ", "Elizabeth, NJ", "Edison, NJ", "Woodbridge, NJ", "Lakewood, NJ", "Toms River, NJ", "Hamilton, NJ", "Trenton, NJ", "Clifton, NJ", "Camden, NJ", "Brick, NJ", "Cherry Hill, NJ", "Passaic, NJ", "Hoboken, NJ")),
+    "new mexico": ("NM", ("Albuquerque, NM", "Las Cruces, NM", "Rio Rancho, NM", "Santa Fe, NM", "Roswell, NM", "Farmington, NM")),
+    "new york": ("NY", ("New York, NY", "Brooklyn, NY", "Queens, NY", "Bronx, NY", "Staten Island, NY", "Buffalo, NY", "Rochester, NY", "Yonkers, NY", "Syracuse, NY", "Albany, NY", "New Rochelle, NY", "Mount Vernon, NY", "Schenectady, NY", "Utica, NY", "White Plains, NY", "Hempstead, NY", "Troy, NY", "Niagara Falls, NY", "Binghamton, NY")),
+    "north carolina": ("NC", ("Charlotte, NC", "Raleigh, NC", "Greensboro, NC", "Durham, NC", "Winston-Salem, NC", "Fayetteville, NC", "Cary, NC", "Wilmington, NC", "High Point, NC", "Concord, NC", "Asheville, NC", "Gastonia, NC", "Greenville, NC", "Jacksonville, NC", "Chapel Hill, NC")),
+    "north dakota": ("ND", ("Fargo, ND", "Bismarck, ND", "Grand Forks, ND", "Minot, ND", "West Fargo, ND")),
+    "ohio": ("OH", ("Columbus, OH", "Cleveland, OH", "Cincinnati, OH", "Toledo, OH", "Akron, OH", "Dayton, OH", "Parma, OH", "Canton, OH", "Youngstown, OH", "Lorain, OH", "Hamilton, OH", "Dublin, OH", "Springfield, OH", "Kettering, OH", "Elyria, OH")),
+    "oklahoma": ("OK", ("Oklahoma City, OK", "Tulsa, OK", "Norman, OK", "Broken Arrow, OK", "Edmond, OK", "Lawton, OK", "Moore, OK", "Midwest City, OK")),
+    "oregon": ("OR", ("Portland, OR", "Salem, OR", "Eugene, OR", "Gresham, OR", "Hillsboro, OR", "Beaverton, OR", "Bend, OR", "Medford, OR", "Springfield, OR", "Corvallis, OR")),
+    "pennsylvania": ("PA", ("Philadelphia, PA", "Pittsburgh, PA", "Allentown, PA", "Reading, PA", "Erie, PA", "Upper Darby, PA", "Scranton, PA", "Bethlehem, PA", "Lancaster, PA", "Harrisburg, PA", "York, PA", "State College, PA", "Wilkes-Barre, PA", "Chester, PA")),
+    "rhode island": ("RI", ("Providence, RI", "Warwick, RI", "Cranston, RI", "Pawtucket, RI", "East Providence, RI", "Woonsocket, RI")),
+    "south carolina": ("SC", ("Charleston, SC", "Columbia, SC", "North Charleston, SC", "Mount Pleasant, SC", "Greenville, SC", "Rock Hill, SC", "Summerville, SC", "Goose Creek, SC", "Hilton Head Island, SC", "Spartanburg, SC", "Myrtle Beach, SC")),
+    "south dakota": ("SD", ("Sioux Falls, SD", "Rapid City, SD", "Aberdeen, SD", "Brookings, SD", "Watertown, SD")),
+    "tennessee": ("TN", ("Nashville, TN", "Memphis, TN", "Knoxville, TN", "Chattanooga, TN", "Clarksville, TN", "Murfreesboro, TN", "Franklin, TN", "Jackson, TN", "Johnson City, TN", "Bartlett, TN", "Hendersonville, TN", "Kingsport, TN")),
+    "texas": ("TX", ("Houston, TX", "Dallas, TX", "Austin, TX", "San Antonio, TX", "Fort Worth, TX", "El Paso, TX", "Arlington, TX", "Corpus Christi, TX", "Plano, TX", "Lubbock, TX", "Irving, TX", "Laredo, TX", "Garland, TX", "Frisco, TX", "McKinney, TX", "Amarillo, TX", "Grand Prairie, TX", "Brownsville, TX", "Killeen, TX", "Pasadena, TX", "Mesquite, TX", "McAllen, TX", "Denton, TX", "Waco, TX", "Midland, TX", "Round Rock, TX")),
+    "utah": ("UT", ("Salt Lake City, UT", "West Valley City, UT", "West Jordan, UT", "Provo, UT", "Sandy, UT", "Orem, UT", "Ogden, UT", "St. George, UT", "Layton, UT", "South Jordan, UT")),
+    "vermont": ("VT", ("Burlington, VT", "South Burlington, VT", "Rutland, VT", "Barre, VT", "Montpelier, VT")),
+
+
+# ==============================================================================
 # 3. EXPANDED INDUSTRY TAXONOMY, OVERTURE STEMS & OSM TAGS
 # ==============================================================================
 
