@@ -1073,6 +1073,232 @@ def web_dork_search(query, max_results=8):
     key = get_serper_key()
 
 # ==============================================================================
+# 8. UNIFIED BUSINESS ENRICHMENT PIPELINE (WEBSITE + SOCIALS + PEOPLE)
+# ==============================================================================
+
+def _person_dedup_key(p):
+    return re.sub(r"[^a-z]", "", str(p.get("name", "")).lower())
+
+
+def _merge_person_records(old, new):
+    for f in ("email", "linkedin", "facebook", "instagram", "threads", "phone", "phone_source"):
+        old[f] = old.get(f) or new.get(f, "")
+    if new.get("source") and new["source"] not in old.get("source", ""):
+        old["source"] = f"{old.get('source', '')} + {new['source']}".strip(" +")
+    old["confidence"] = min(100, max(old.get("confidence", 50), new.get("confidence", 50)) + 10)
+
+
+def enrich_single_business(biz, deep_social_search=True):
+    raw_site = str(biz.get("Website", "") or "").strip()
+    name = str(biz.get("Business Name", "") or "").strip()
+    location = str(biz.get("Location", "") or "").strip()
+
+    bio_urls_to_scan = list()
+    if raw_site and is_bio_aggregator(raw_site):
+        bio_urls_to_scan.append(raw_site)
+        u = ""
+    elif raw_site and is_aggregator_host(raw_site):
+        u = ""
+    else:
+        u = normalize_website_url(raw_site)
+
+    phone_candidates = {}
+
+    def add_phone(raw_p, src, weight):
+        p = clean_phone(raw_p)
+        if p:
+            entry = phone_candidates.setdefault(p, [0, set()])
+            entry[0] += weight
+            entry[1].add(src)
+
+    existing_srcs = [s for s in str(biz.get("Phone Sources", "") or "").split(" + ") if s and s != "Website"]
+    for i, raw_p in enumerate(str(biz.get("Phone", "") or "").split(", ")):
+        if i == 0:
+            for s in (existing_srcs or ["Listing"]):
+                add_phone(raw_p, s, 3)
+        else:
+            add_phone(raw_p, "Listing", 3)
+    add_phone(biz.get("_npi_phone", ""), "NPI Registry", 3)
+
+    emails_found = {e.lower().strip() for e in str(biz.get("Email", "") or "").split(", ") if e.strip()}
+    social_cands = {
+        "li": list(),
+        "li_personal": list(),
+        "fb": list(),
+        "ig": list(),
+        "th": list(),
+        "x": list(),
+        "yt": list(),
+        "tt": list(),
+    }
+
+    for col in ("LinkedIn", "Facebook", "Instagram", "Other Socials"):
+        for val in str(biz.get(col) or "").split(", "):
+            if val.strip():
+                collect_social_candidate(val.strip(), social_cands, allow_personal_li=True)
+
+    people_map = {}
+    for p in biz.get("_people") or list():
+        pk = _person_dedup_key(p)
+        if pk:
+            people_map[pk] = dict(p)
+
+    reached = False
+    site_names = list()
+    dom = host_of(u) if u else ""
+
+    if u:
+        status_label, final_u, home_html, latency_ms, _ = probe_url_live(u, timeout=8)
+        biz["Website Status"] = status_label
+        biz["Site Latency (ms)"] = latency_ms
+
+        if is_live_status(status_label) and home_html:
+            reached = True
+            base_url = final_u or u
+            dom = host_of(base_url) or dom
+            pages_to_scan = (
+                (base_url, home_html),
+                (urljoin(base_url, "/about"), None),
+                (urljoin(base_url, "/about-us"), None),
+                (urljoin(base_url, "/team"), None),
+                (urljoin(base_url, "/our-team"), None),
+                (urljoin(base_url, "/contact"), None),
+                (urljoin(base_url, "/contact-us"), None),
+            )
+            sess = get_http_session()
+            seen_page_urls = set()
+
+            for idx, (pg_url, preloaded_html) in enumerate(pages_to_scan):
+                norm_pg = pg_url.rstrip("/").lower()
+                if norm_pg in seen_page_urls:
+                    continue
+                seen_page_urls.add(norm_pg)
+
+                ht = preloaded_html
+                if ht is None:
+                    try:
+                        r = sess.get(pg_url, headers=get_headers(base_url), timeout=5, allow_redirects=True, verify=False)
+                        if r.status_code != 200 or "text/html" not in r.headers.get("Content-Type", "").lower():
+                            continue
+                        ht = r.text[:550000]
+                    except Exception:
+                        continue
+
+                sp = BeautifulSoup(ht, "html.parser")
+                ld_phones, ld_names, same_as = extract_ld_org_metadata(sp)
+                for raw_p in ld_phones:
+                    add_phone(raw_p, "Website", 3)
+                for s_url in same_as:
+                    if is_bio_aggregator(s_url):
+                        bio_urls_to_scan.append(s_url)
+                    else:
+                        collect_social_candidate(s_url, social_cands, allow_personal_li=True)
+
+                if idx == 0:
+                    site_names.extend(ld_names[:5])
+                    if sp.title and sp.title.string:
+                        site_names.append(sp.title.string)
+                    og = sp.find("meta", property="og:site_name")
+                    if og and og.get("content"):
+                        site_names.append(og["content"])
+
+                for a in sp.find_all("a", href=True):
+                    hr = a["href"].strip()
+                    lw = hr.lower()
+                    if lw.startswith("mailto:"):
+                        e = lw.replace("mailto:", "").split("?")[0].strip()
+                        if EMAIL_RE.fullmatch(e) and not any(b in e for b in BAD_EMAIL_SUBSTRINGS):
+                            emails_found.add(e)
+                    elif lw.startswith("tel:"):
+                        add_phone(hr, "Website", 2)
+                    elif is_bio_aggregator(hr):
+                        bio_urls_to_scan.append(hr)
+                    else:
+                        collect_social_candidate(hr, social_cands, allow_personal_li=True)
+
+                for m in list(dict.fromkeys(RAW_SOCIAL_RE.findall(ht)))[:70]:
+                    collect_social_candidate(m.replace("\\/", "/").rstrip(".,;)\"'\\"), social_cands, allow_personal_li=True)
+
+                for bm in list(dict.fromkeys(BIO_LINK_RE.findall(ht)))[:5]:
+                    bio_urls_to_scan.append(bm.replace("\\/", "/").rstrip(".,;)\"'\\"))
+
+                for e in EMAIL_RE.findall(ht):
+                    el = e.lower()
+                    if not any(b in el for b in BAD_EMAIL_SUBSTRINGS):
+                        emails_found.add(el)
+
+                for p in extract_text_phones(sp.get_text(" ")[:200000]):
+                    add_phone(p, "Website", 1)
+
+                for person in extract_people_from_soup(sp, pg_url):
+                    pk = _person_dedup_key(person)
+                    if not pk:
+                        continue
+                    if pk in people_map:
+                        _merge_person_records(people_map[pk], person)
+                    else:
+                        people_map[pk] = person
+
+                if emails_found and any(social_cands[k] for k in ("li", "fb", "ig")) and people_map and phone_candidates:
+                    break
+    else:
+        biz["Website Status"] = "Bio Link Only" if bio_urls_to_scan else "No Website"
+        biz["Site Latency (ms)"] = ""
+
+    for b_url in list(dict.fromkeys(bio_urls_to_scan))[:2]:
+        scrape_bio_aggregator_links(b_url, social_cands)
+
+    core_dom = re.sub(r"[^a-z0-9]", "", dom.split(".")[0]) if dom else ""
+    toks = name_tokens(name)
+
+    if deep_social_search and not (social_cands["li"] and social_cands["fb"] and social_cands["ig"]):
+        resolve_company_socials_via_search(name, location, dom, social_cands)
+
+    if deep_social_search and not people_map:
+        for found_p in discover_founder_when_missing(name, location, dom):
+            pk = _person_dedup_key(found_p)
+            if pk:
+                people_map[pk] = found_p
+
+    sorted_people = sorted(people_map.values(), key=lambda x: (title_rank(x.get("title", "")), -x.get("confidence", 50)))[:6]
+    if deep_social_search and sorted_people:
+        lead_person = sorted_people[0]
+        if not (lead_person.get("linkedin") and (lead_person.get("instagram") or lead_person.get("facebook"))):
+            p_socials = resolve_person_socials_via_search(lead_person["name"], name, location)
+            for sk in ("linkedin", "instagram", "facebook", "threads"):
+                if not lead_person.get(sk) and p_socials.get(sk):
+                    lead_person[sk] = p_socials[sk]
+            if "Social Search" not in lead_person.get("source", ""):
+                lead_person["source"] = f"{lead_person.get('source', '')} + Social Search".strip(" +")
+            lead_person["confidence"] = min(100, lead_person.get("confidence", 60) + 10)
+
+    best_li = pick_best_social(social_cands["li"], core_dom, toks)
+    if not best_li and social_cands["li_personal"]:
+        best_li = social_cands["li_personal"][0]
+
+    best_fb = pick_best_social(social_cands["fb"], core_dom, toks)
+    best_ig = pick_best_social(social_cands["ig"], core_dom, toks)
+    best_th = pick_best_social(social_cands["th"], core_dom, toks)
+    best_x = pick_best_social(social_cands["x"], core_dom, toks)
+    best_yt = pick_best_social(social_cands["yt"], core_dom, toks)
+    best_tt = pick_best_social(social_cands["tt"], core_dom, toks)
+
+    other_list = [x for x in (best_th, best_x, best_yt, best_tt) if x]
+    biz["LinkedIn"] = best_li
+    biz["Facebook"] = best_fb
+    biz["Instagram"] = best_ig
+    biz["Other Socials"] = ", ".join(other_list)
+
+    person_phones = {p.get("phone") for p in sorted_people if p.get("phone")}
+    for num in list(phone_candidates):
+        if phone_candidates[num][1] == {"Website"} and num in person_phones and len(phone_candidates) > 1:
+            del phone_candidates[num]
+
+    ranked_phones = sorted(phone_candidates.items(), key=lambda kv: (-len(kv[1][1]), -kv[1][0]))
+    biz["Phone"] = ranked_phones[0][0] if ranked_phones else ""
+    biz["Phone Sources"] = " + ".join(sorted(ranked_phones[0][1][1])) if ranked_phones else ""
+
+# ==============================================================================
 # 9. MULTI-SOURCE HIGH-VOLUME DISCOVERY ENGINE (OVERTURE + OSM + WEB + NPI)
 # ==============================================================================
 
