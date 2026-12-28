@@ -1209,6 +1209,77 @@ def merge_npi_officials_into_businesses(dedup_map):
 
 
 def run_full_discovery(industry, location, deep_places=True, max_grid_cities=16):
+    is_state, state_code, cities = resolve_location_grid(location)
+    categories = resolve_industry_categories(industry)
+
+    q_pairs = []
+    limit_cities = cities[:max_grid_cities] if deep_places else cities[:10]
+    for i, city_lbl in enumerate(limit_cities):
+        cat_term = categories[i % len(categories)]
+        q_pairs.append((f"{cat_term} in {city_lbl}", city_lbl))
+        if deep_places and i < 6:
+            alt_cat = categories[(i + 1) % len(categories)]
+            if alt_cat != cat_term:
+                q_pairs.append((f"{alt_cat} in {city_lbl}", city_lbl))
+
+    city_filter = "" if is_state else location.split(",")[0].strip()
+    errs, raw = [], []
+
+    def _overture_job():
+        try:
+            rows = fetch_overture_places(industry, state_code, city_filter, limit=25000)
+            for r in rows:
+                if r["Website"] and not is_valid_company_site(r["Website"]):
+                    r["Website"] = ""
+            return rows
+        except Exception as e:
+            errs.append(f"Overture: {type(e).__name__}: {e}")
+            return []
+
+    pool = ThreadPoolExecutor(max_workers=24)
+    futs = [
+        pool.submit(_overture_job),
+        pool.submit(fetch_osm_overpass_places, industry, state_code, city_filter, errs),
+        pool.submit(fetch_npi_registry_supplement, industry, state_code, cities, errs),
+    ]
+    for q, label in q_pairs:
+        futs.append(pool.submit(_web_discovery_worker, q, label, deep_places, errs))
+
+    try:
+        for f in as_completed(futs, timeout=DISCOVERY_TIME_BUDGET):
+            try:
+                raw.extend(f.result())
+            except Exception as e:
+                errs.append(f"Source warning: {type(e).__name__}")
+    except FutTimeout:
+        errs.append("Some slow sources timed out and were skipped.")
+    pool.shutdown(wait=False, cancel_futures=True)
+
+    dedup = {}
+    for it in raw:
+        site = it.get("Website", "")
+        d = root_domain(site) if site and is_valid_company_site(site) else ""
+        nk = re.sub(r"[^a-z0-9]", "", str(it.get("Business Name", "")).lower())
+        if not d and not nk:
+            continue
+        key = d if d else f"local_{nk}_{str(it.get('Location', ''))[:35]}"
+        if key in dedup:
+            existing = dedup[key]
+            if not existing.get("Phone") and it.get("Phone"):
+                existing["Phone"] = it["Phone"]
+            if not existing.get("Website") and d:
+                existing["Website"] = site
+            for sc_col in ("LinkedIn", "Facebook", "Instagram", "Other Socials", "Email"):
+                if not existing.get(sc_col) and it.get(sc_col):
+                    existing[sc_col] = it[sc_col]
+            continue
+        dedup[key] = it
+
+    dedup = merge_npi_officials_into_businesses(dedup)
+    ordered = sorted(dedup.values(), key=lambda x: (0 if x.get("Website") else 1, x.get("Business Name", "")))
+    return ordered, state_code, len(q_pairs), list(dict.fromkeys(errs))
+
+
 # ==============================================================================
 # 10. SQLITE MASTER VAULT PERSISTENCE & AGGREGATOR POLLUTION AUTO-REPAIR
 # ==============================================================================
@@ -1337,96 +1408,3 @@ def repair_aggregator_pollution():
             conn.execute(
                 "UPDATE OR IGNORE businesses SET domain = ?, website = '', site_status = 'No Website', "
                 "linkedin = '', facebook = '', instagram = '', other_socials = '', "
-                "email = '', email_check = '', last_verified = '', verified = 'Phone Only' WHERE domain = ?",
-                (new_key, old_dom),
-            )
-            conn.execute("DELETE FROM businesses WHERE domain = ?", (old_dom,))
-            repaired += 1
-    conn.commit()
-    conn.close()
-    return repaired
-
-
-def compute_biz_key(r):
-    site = str(r.get("Website", "") or "").strip()
-    if site and is_valid_company_site(site):
-        dom = root_domain(site)
-        if dom:
-            return dom
-    nk = re.sub(r"[^a-z0-9]", "", str(r.get("Business Name", "")).lower())
-    return f"local_{nk}_{str(r.get('Location', ''))[:35]}"
-
-
-def save_businesses_to_vault(records, state_code="", industry_tag=""):
-    if not records:
-        return 0
-    now = datetime.utcnow().isoformat()
-    today = now[:10]
-    tag = industry_tag.lower().strip()
-    rows = []
-    for r in records:
-        score = r.get("Confidence Score")
-        lat = r.get("Site Latency (ms)")
-        raw_site = str(r.get("Website", "") or "").strip()
-        clean_ws = raw_site if (raw_site and is_valid_company_site(raw_site)) else ""
-        rows.append((
-            compute_biz_key(r),
-            r.get("Business Name", ""),
-            clean_ws,
-            r.get("Email", ""),
-            r.get("Phone", ""),
-            r.get("Alt Phone", ""),
-            r.get("Phone Sources", ""),
-            r.get("LinkedIn", ""),
-            r.get("Facebook", ""),
-            r.get("Instagram", ""),
-            r.get("Other Socials", ""),
-            r.get("Verified", ""),
-            r.get("Location", ""),
-            r.get("_state") or state_code,
-            tag,
-            now,
-            today,
-            r.get("Last Verified", ""),
-            r.get("Website Status", ""),
-            int(lat) if str(lat).isdigit() else None,
-            int(score) if str(score).isdigit() else None,
-            r.get("Email Check", ""),
-        ))
-    conn = get_db_conn()
-    conn.executemany(BIZ_UPSERT_SQL, rows)
-    conn.commit()
-    conn.close()
-    return len(rows)
-
-
-def save_people_to_vault(records, state_code=""):
-    now = datetime.utcnow().isoformat()
-    rows = []
-    for r in records:
-        people = r.get("_people") or []
-        if not people:
-            continue
-        key = compute_biz_key(r)
-        st_code = r.get("_state") or state_code
-        raw_site = str(r.get("Website", "") or "").strip()
-        clean_ws = raw_site if (raw_site and is_valid_company_site(raw_site)) else ""
-        for p in people:
-            name = str(p.get("name", "")).strip()
-            nk = re.sub(r"[^a-z]", "", name.lower())
-            if not nk:
-                continue
-            email = str(p.get("email", "")).lower().strip()
-            phone = p.get("phone", "")
-            rows.append((
-                f"{key}|{nk}",
-                key,
-                r.get("Business Name", ""),
-                clean_ws,
-                name,
-                p.get("title", ""),
-                email,
-                "Found on site" if email else "",
-                p.get("linkedin", ""),
-                p.get("facebook", ""),
-
