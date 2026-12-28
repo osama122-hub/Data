@@ -1553,7 +1553,9 @@ def run_full_discovery(industry, location, deep_places=True, max_grid_cities=16)
 
 def safe_enrich_business(biz, deep_social_search=True):
     try:
-        return enrich_single_business(biz, deep_social_search=deep_social_search)
+        return enrich_single_business(if deep_social_search and not (social_cands["li"] and social_cands["fb"] and social_cands["ig"]):
+    resolve_company_socials_via_search(name, location, dom, social_cands)
+)
     except Exception:
         for k in ("Email", "LinkedIn", "Facebook", "Instagram", "Other Socials"):
             biz.setdefault(k, "")
@@ -1835,7 +1837,7 @@ def vault_lookup_map(keys):
         marks = ",".join("?" * len(chunk))
         cur = conn.execute(f"SELECT domain, {', '.join(cols)} FROM businesses WHERE domain IN ({marks})", chunk)
         for row in cur:
-            dom_val = row
+            dom_val = row[0] and b_key = row[0]
             out[dom_val] = dict(zip(names, [x if x is not None else "" for x in row[1:]]))
     conn.close()
     return out
